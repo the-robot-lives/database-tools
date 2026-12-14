@@ -42,13 +42,30 @@
 # mysqldump procedure (docs/stage-bifurcation.md Phase 3) — not this script.
 # =============================================================================
 set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve through symlinks (~/.local/bin installs link here), so SCRIPT_DIR is
+# the real bin/ inside the submodule and INFRA_ROOT detection below works.
+_src="${BASH_SOURCE[0]}"
+while [[ -L "$_src" ]]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" == /* ]] || _src="$_dir/$_src"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
 K8_LIB_DIR="${K8_LIB_DIR:-${HOME}/.local/share/k8-lib}"
 # INFRA_ROOT: explicit env wins; else the gnp-infra superproject this
-# submodule lives in (independent of cwd); else cwd as a last resort.
+# submodule lives in (only works from the submodule checkout itself — not from
+# a linked worktree or an installed copy); else the nearest directory at or
+# above cwd that holds the chart; else cwd, and the Chart.yaml check below
+# says so.
 if [[ -z "${INFRA_ROOT:-}" ]]; then
   INFRA_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-superproject-working-tree 2>/dev/null || true)"
-  [[ -n "$INFRA_ROOT" ]] || INFRA_ROOT="$(pwd)"
+  if [[ -z "$INFRA_ROOT" ]]; then
+    _d="$(pwd -P)"
+    while [[ "$_d" != "/" && ! -f "$_d/helm/stage-gnp-timescaledb/Chart.yaml" ]]; do
+      _d="$(dirname "$_d")"
+    done
+    [[ -f "$_d/helm/stage-gnp-timescaledb/Chart.yaml" ]] && INFRA_ROOT="$_d" || INFRA_ROOT="$(pwd)"
+  fi
 fi
 EXPECTED_CONTEXT="${STAGE_DB_REFRESH_CONTEXT:-gnp}"
 PROD_NAMESPACE="gnp"
@@ -141,6 +158,9 @@ if [[ -z "$NEW_TAG" ]]; then
     NEW_TAG="v$(date -u +%Y%m%d%H%M%S)"
   fi
 fi
+# The tag lands in a PVC name, a sed expression and a grep pattern: only
+# v<digits> is accepted (the auto-generated fallbacks above also match).
+[[ "$NEW_TAG" =~ ^v[0-9]+$ ]] || die "Invalid --tag '$NEW_TAG': expected v<digits> (e.g. v5)."
 [[ "$NEW_TAG" == "$CURRENT_TAG" ]] && die "New tag ($NEW_TAG) matches current tag — refusing to no-op-clone onto the same PVC."
 
 OLD_PVC="stage-gnp-timescaledb-data-${CURRENT_TAG}"
@@ -150,7 +170,8 @@ NEW_PVC="stage-gnp-timescaledb-data-${NEW_TAG}"
 # The clone replaces stage's databasechangelog with prod's, so anything stage
 # ran that prod didn't is silently lost (schema AND its recorded history).
 step "Comparing stage vs prod databasechangelog"
-CHANGELOG_SQL="select filename||'|'||id from databasechangelog order by 1"
+# Tab-separated: filenames and ids may contain '|', never a tab.
+CHANGELOG_SQL="select filename||chr(9)||id from databasechangelog order by 1"
 PROD_CHANGELOG="$(kubectl -n "$PROD_NAMESPACE" exec "$PROD_DB_TARGET" -c timescaledb -- \
   psql -U postgres -d "$PROD_DB_NAME" -Atc "$CHANGELOG_SQL" 2>/dev/null)" \
   || die "Could not read prod databasechangelog via $PROD_NAMESPACE/$PROD_DB_TARGET."
@@ -165,7 +186,7 @@ if [[ "$STAGE_READABLE" == "true" ]]; then
   STAGE_ONLY_COUNT="$(grep -c . <<<"$STAGE_ONLY" || true)"
   if (( STAGE_ONLY_COUNT > 0 )); then
     warn "Stage has ${STAGE_ONLY_COUNT} changeset(s) prod lacks — the clone erases them:"
-    cut -d'|' -f1 <<<"$STAGE_ONLY" | sort | uniq -c | sed 's/^/      /'
+    cut -d$'\t' -f1 <<<"$STAGE_ONLY" | sort | uniq -c | sed 's/^/      /'
     [[ "$ALLOW_STAGE_ONLY_LOSS" == "true" || "$DRY_RUN" == "true" ]] \
       || die "Promote them to prod first, or re-run with --allow-stage-only-loss and re-apply them to stage afterwards."
   else
@@ -177,8 +198,10 @@ elif [[ -n "$CURRENT_TAG" ]]; then
     || die "Wake stage ($POD) and re-run, or pass --allow-stage-only-loss to skip the check."
 fi
 
-PRE_RUN_REVISION="$(helm -n "$NAMESPACE" history "$RELEASE" --max 1 -o json 2>/dev/null \
-  | sed -n 's/.*"revision":\([0-9]*\).*/\1/p' | head -1)"
+# Guarded: a missing release (first-time clone) must not trip set -e/pipefail.
+PRE_RUN_REVISION="$( { helm -n "$NAMESPACE" history "$RELEASE" --max 1 -o json 2>/dev/null \
+  | sed -n 's/.*"revision":\([0-9]*\).*/\1/p' | head -1; } || true)"
+[[ -n "$PRE_RUN_REVISION" ]] || warn "No helm history for $RELEASE — no rollback target if this run fails."
 
 echo ""
 echo "  ─────────────────────────────────────────────────────────"
@@ -206,15 +229,18 @@ if [[ "$ASSUME_YES" != "true" ]]; then
 fi
 
 # ── Delete the StatefulSet (PVC retained per persistentVolumeClaimRetentionPolicy) ──
-MUTATED=true
+# MUTATED is set immediately before each first cluster change, so the exit
+# hint only fires once something has actually been touched.
 if [[ -n "$CURRENT_TAG" ]]; then
   step "Deleting StatefulSet $STS (foreground — waits for pod termination)"
+  MUTATED=true
   kubectl -n "$NAMESPACE" delete statefulset "$STS" --cascade=foreground --wait=true
   ok "StatefulSet deleted; PVC $OLD_PVC retained"
 fi
 
 # ── Recreate with new volumeTag, KEDA off ───────────────────────────────────
 step "helm upgrade — new volumeTag=$NEW_TAG, keda.enabled=false"
+MUTATED=true
 helm upgrade --install "$RELEASE" "$CHART_DIR" \
   --namespace "$NAMESPACE" --create-namespace \
   --set "clone.volumeTag=${NEW_TAG}" \
