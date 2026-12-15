@@ -83,6 +83,10 @@ CHART_DIR="${INFRA_ROOT}/helm/stage-gnp-timescaledb"
 STS="stage-gnp-timescaledb"
 POD="stage-gnp-timescaledb-0"
 MARKER="/var/lib/postgresql/data/pgdata/.stage-promoted"
+# promote.sh (postStart hook) never exits non-zero — that would kill the
+# container and run preStop, which drops the replication slot before
+# promotion. It writes problems here instead and withholds the marker.
+ERRFILE="/var/lib/postgresql/data/pgdata/.stage-promote-error"
 
 DRY_RUN=false
 ASSUME_YES=false
@@ -256,6 +260,10 @@ while true; do
     ok "Promotion marker present — clone complete"
     break
   fi
+  PROMOTE_ERR="$(kubectl -n "$NAMESPACE" exec "$POD" -c timescaledb -- cat "$ERRFILE" 2>/dev/null || true)"
+  if [[ -n "$PROMOTE_ERR" ]]; then
+    die "promote.sh reported: ${PROMOTE_ERR} — fix it, then restart the pod (kubectl -n $NAMESPACE delete pod $POD) to re-run promotion."
+  fi
   if (( ELAPSED >= POLL_TIMEOUT_SECONDS )); then
     die "Timed out after ${POLL_TIMEOUT_SECONDS}s waiting for promotion. Check: kubectl -n $NAMESPACE logs $POD -c timescaledb"
   fi
@@ -263,6 +271,17 @@ while true; do
   sleep "$POLL_INTERVAL_SECONDS"
   ELAPSED=$(( ELAPSED + POLL_INTERVAL_SECONDS ))
 done
+
+# ── The clone's replication slot must be gone from PRODUCTION ───────────────
+# A leftover stage_clone slot pins WAL on the prod primary.
+step "Checking prod for a leftover stage_clone replication slot"
+SLOT_LEFT="$(kubectl -n "$PROD_NAMESPACE" exec "$PROD_DB_TARGET" -c timescaledb -- \
+  psql -U postgres -d "$PROD_DB_NAME" -Atc "select count(*) from pg_replication_slots where slot_name = 'stage_clone'" 2>/dev/null || echo "?")"
+if [[ "$SLOT_LEFT" == "0" ]]; then
+  ok "No stage_clone slot on prod"
+else
+  die "Prod still has the stage_clone replication slot (or it could not be checked: '$SLOT_LEFT'). Drop it on prod: SELECT pg_drop_replication_slot('stage_clone');"
+fi
 
 # ── Re-enable KEDA ───────────────────────────────────────────────────────────
 step "helm upgrade — keda.enabled=true"
