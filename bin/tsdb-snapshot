@@ -7,7 +7,10 @@
 # checkpoint to complete, then spreads it — this can take several minutes on a
 # busy primary; the inline wait is generous (K8_TSDB_PSQL_WAIT_SECS, default 900s).
 # An exit/signal hook always releases backup mode; a non-exclusive backup is
-# session-scoped and also auto-aborts if its psql session drops.
+# session-scoped and also auto-aborts if its psql session drops. The bracket
+# session disables statement/idle timeouts for itself and sends a keepalive
+# every K8_TSDB_KEEPALIVE_SECS (default 300) while the EBS upload runs, so a
+# server idle_session_timeout cannot silently end backup mode mid-wait.
 # Pass --crash-only to skip the pg_backup bracket (e.g. for standby volumes).
 #
 # Usage:
@@ -140,7 +143,13 @@ _psql_session_exec() {
   local sql="$1"
   local marker="__TSDB_SNAP_DONE__"
   truncate -s 0 "$_PSQL_OUT"
+  # The bracket session must outlive a long EBS upload. Server-side idle
+  # timers (prod: idle_session_timeout=30min on the postgres role) would end it
+  # mid-wait and silently abort the non-exclusive backup, so switch them off
+  # for this session along with the statement timeout.
   echo "SET statement_timeout = 0;" >&7
+  echo "SET idle_session_timeout = 0;" >&7
+  echo "SET idle_in_transaction_session_timeout = 0;" >&7
   echo "$sql" >&7
   echo "SELECT '${marker}';" >&7
   local _wait=0
@@ -258,7 +267,24 @@ if [[ "$CONSISTENT" == "true" ]]; then
 
   _snap_start="$(date +%s)"
   _last_progress=""
+  _last_keepalive="$_snap_start"
+  _BACKUP_LOST=0
+  KEEPALIVE_SECS="${K8_TSDB_KEEPALIVE_SECS:-300}"
   while true; do
+    # Keepalive + liveness: a round trip on the bracket session every
+    # KEEPALIVE_SECS keeps intermediaries from idling the exec stream and
+    # detects a dropped session now, not after the upload finishes.
+    if [[ "$_BACKUP_LOST" == "0" && $(( $(date +%s) - _last_keepalive )) -ge "$KEEPALIVE_SECS" ]]; then
+      _ka_rc=0
+      _psql_session_exec "SELECT 1;" >/dev/null 2>&1 || _ka_rc=$?
+      _last_keepalive="$(date +%s)"
+      if [[ $_ka_rc -eq 3 ]] || ! kill -0 "$_PSQL_PID" 2>/dev/null; then
+        warn "Backup psql session dropped during the EBS wait — backup mode is LOST. Snapshot ${SNAPSHOT_ID} will be crash-consistent only (Postgres recovers it like an unclean shutdown)."
+        _BACKUP_LOST=1
+        _BACKUP_ACTIVE=0
+      fi
+    fi
+
     _elapsed="$(( $(date +%s) - _snap_start ))"
     if [[ "$SNAPSHOT_TIMEOUT" -gt 0 && "$_elapsed" -ge "$SNAPSHOT_TIMEOUT" ]]; then
       warn "Snapshot wait timed out after ${SNAPSHOT_TIMEOUT}s — releasing backup mode anyway"
@@ -296,7 +322,9 @@ if [[ "$CONSISTENT" == "true" ]]; then
   done
 
   step "Stopping Postgres backup mode"
-  if _psql_session_exec "SELECT pg_backup_stop();" >/dev/null; then
+  if [[ "$_BACKUP_LOST" == "1" ]]; then
+    warn "Skipping pg_backup_stop: the session was lost mid-wait. Snapshot ${SNAPSHOT_ID} is crash-consistent, not backup-bracketed."
+  elif _psql_session_exec "SELECT pg_backup_stop();" >/dev/null; then
     _BACKUP_ACTIVE=0
     ok "Backup mode released"
   else
