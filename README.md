@@ -43,6 +43,7 @@ liquibase-shell shared-postgres -- --changelog-file=/path/to/changelog.yaml stat
 
 liquibase-update                         # legacy one-shot Liquibase update Job
 tsdb-snapshot                            # create/manage TimescaleDB snapshots
+stage-db-refresh --tag vN [--dry-run]   # re-clone stage-gnp-timescaledb from prod (guards stage-only Liquibase)
 ```
 
 Non-interactive / agent use:

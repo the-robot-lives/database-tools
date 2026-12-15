@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# =============================================================================
+# stage-db-refresh — one-shot re-clone of stage-gnp-timescaledb from prod
+#
+# Implements Phase 7 of docs/stage-bifurcation.md ("Data Refresh Script",
+# left as future work there). stage-gnp-timescaledb's chart already knows how
+# to clone+promote+rename on FIRST boot against a fresh PVC (see
+# helm/stage-gnp-timescaledb/templates/configmap.yaml init-clone.sh /
+# promote.sh) — this script just drives that existing machinery end to end:
+#
+#   1. Bump clone.volumeTag so the StatefulSet's volumeClaimTemplate gets a
+#      new name (the current PVC is immutable on the STS, so a same-name
+#      volumeClaimTemplate would not force a re-clone).
+#   2. Delete the StatefulSet (persistentVolumeClaimRetentionPolicy: Retain
+#      keeps the OLD PVC around, untouched, as a rollback point).
+#   3. helm upgrade with the new volumeTag and keda.enabled=false (scale-to-
+#      zero must stay off during a clone — see values.yaml's own warning).
+#   4. Poll for the .stage-promoted marker (pg_basebackup + promote.sh
+#      completing) via kubectl exec.
+#   5. helm upgrade again with keda.enabled=true to re-enable scale-to-zero.
+#
+# The old PVC is NEVER deleted by this script — it's printed at the end so
+# you can verify the new clone before reclaiming the old volume's storage.
+#
+# Usage:
+#   stage-db-refresh                  # plan + prompt for confirmation
+#   stage-db-refresh --yes            # skip the interactive confirmation
+#   stage-db-refresh --dry-run        # print the plan + pre-flight and exit (read-only cluster calls)
+#   stage-db-refresh --tag v3         # explicit new volumeTag (default: auto-increment)
+#   stage-db-refresh --allow-stage-only-loss
+#                                     # proceed even though stage has Liquibase
+#                                     # changesets prod lacks (the clone erases them)
+#
+# Pre-flight (read-only): asserts the kubectl context (STAGE_DB_REFRESH_CONTEXT,
+# default gnp), and diffs stage vs prod databasechangelog (filename|id). Any
+# stage-only changeset blocks the run unless --allow-stage-only-loss is given —
+# promote them to prod first, or plan to re-apply them to stage afterwards.
+# On failure after the StatefulSet is deleted, prints the `helm rollback`
+# command for the pre-run revision (restores the old PVC + KEDA state).
+#
+# Scope: TimescaleDB only. MySQL stage refresh is a separate, already-manual
+# mysqldump procedure (docs/stage-bifurcation.md Phase 3) — not this script.
+# =============================================================================
+set -euo pipefail
+# Resolve through symlinks (~/.local/bin installs link here), so SCRIPT_DIR is
+# the real bin/ inside the submodule and INFRA_ROOT detection below works.
+_src="${BASH_SOURCE[0]}"
+while [[ -L "$_src" ]]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" == /* ]] || _src="$_dir/$_src"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+K8_LIB_DIR="${K8_LIB_DIR:-${HOME}/.local/share/k8-lib}"
+# INFRA_ROOT: explicit env wins; else the gnp-infra superproject this
+# submodule lives in (only works from the submodule checkout itself — not from
+# a linked worktree or an installed copy); else the nearest directory at or
+# above cwd that holds the chart; else cwd, and the Chart.yaml check below
+# says so.
+if [[ -z "${INFRA_ROOT:-}" ]]; then
+  INFRA_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-superproject-working-tree 2>/dev/null || true)"
+  if [[ -z "$INFRA_ROOT" ]]; then
+    _d="$(pwd -P)"
+    while [[ "$_d" != "/" && ! -f "$_d/helm/stage-gnp-timescaledb/Chart.yaml" ]]; do
+      _d="$(dirname "$_d")"
+    done
+    [[ -f "$_d/helm/stage-gnp-timescaledb/Chart.yaml" ]] && INFRA_ROOT="$_d" || INFRA_ROOT="$(pwd)"
+  fi
+fi
+EXPECTED_CONTEXT="${STAGE_DB_REFRESH_CONTEXT:-gnp}"
+PROD_NAMESPACE="gnp"
+PROD_DB_TARGET="deploy/gnp-timescaledb"
+PROD_DB_NAME="gnp-prod-db"
+STAGE_DB_NAME="gnp-stage-db"
+
+source "$K8_LIB_DIR/bin/common.sh"
+source "$K8_LIB_DIR/bin/assist.sh"
+_k8_check_assist "$0" "$@"
+
+NAMESPACE="gnp-staging"
+RELEASE="stage-gnp-timescaledb"
+CHART_DIR="${INFRA_ROOT}/helm/stage-gnp-timescaledb"
+STS="stage-gnp-timescaledb"
+POD="stage-gnp-timescaledb-0"
+MARKER="/var/lib/postgresql/data/pgdata/.stage-promoted"
+# promote.sh (postStart hook) never exits non-zero — that would kill the
+# container and run preStop, which drops the replication slot before
+# promotion. It writes problems here instead and withholds the marker.
+ERRFILE="/var/lib/postgresql/data/pgdata/.stage-promote-error"
+
+DRY_RUN=false
+ASSUME_YES=false
+ALLOW_STAGE_ONLY_LOSS=false
+NEW_TAG=""
+PRE_RUN_REVISION=""
+MUTATED=false
+COMPLETED=false
+# Bound how long we'll poll for promotion. Prod data dir was ~74.2Gi on
+# 2026-07-07 (see values.yaml comment); pg_basebackup + catch-up over
+# cluster-internal network is normally well under an hour, but bound
+# generously rather than hang the operator's terminal forever.
+POLL_TIMEOUT_SECONDS="${STAGE_DB_REFRESH_TIMEOUT:-7200}"
+POLL_INTERVAL_SECONDS=20
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=true; shift ;;
+    --yes) ASSUME_YES=true; shift ;;
+    --tag) NEW_TAG="$2"; shift 2 ;;
+    --tag=*) NEW_TAG="${1#--tag=}"; shift ;;
+    --allow-stage-only-loss) ALLOW_STAGE_ONLY_LOSS=true; shift ;;
+    -h|--help)
+      sed -n '2,45p' "$0"; exit 0 ;;
+    *) die "Unknown argument: $1" ;;
+  esac
+done
+
+command -v helm >/dev/null || die "helm not found in PATH"
+command -v kubectl >/dev/null || die "kubectl not found in PATH"
+
+# ── Pre-flight: right cluster, right chart ──────────────────────────────────
+CURRENT_CONTEXT="$(kubectl config current-context 2>/dev/null || true)"
+[[ "$CURRENT_CONTEXT" == "$EXPECTED_CONTEXT" ]] \
+  || die "kubectl context is '${CURRENT_CONTEXT:-<none>}', expected '$EXPECTED_CONTEXT' (override with STAGE_DB_REFRESH_CONTEXT)."
+[[ -f "$CHART_DIR/Chart.yaml" ]] \
+  || die "Chart not found at $CHART_DIR — set INFRA_ROOT to the gnp-infra checkout."
+
+# ── Recovery hint if we fail after touching the cluster ─────────────────────
+on_exit() {
+  local rc=$?
+  if [[ "$MUTATED" == "true" && "$COMPLETED" != "true" ]]; then
+    echo ""
+    warn "stage-db-refresh did not finish (exit $rc). Stage may be down and KEDA may be disabled."
+    if [[ -n "$PRE_RUN_REVISION" ]]; then
+      warn "If the clone has NOT been promoted, restore the previous volume and KEDA state with:"
+      echo "      helm -n $NAMESPACE rollback $RELEASE $PRE_RUN_REVISION --wait --timeout 10m"
+    fi
+    warn "Old PVC ${OLD_PVC:-<none>} is retained; new PVC ${NEW_PVC:-<none>} may hold a partial clone."
+    warn "Check: kubectl -n $NAMESPACE get sts,pods,pvc,scaledobject | grep timescale"
+  fi
+}
+trap on_exit EXIT
+
+# ── Resolve current volume tag from the live StatefulSet ───────────────────
+step "Resolving current clone.volumeTag from the live StatefulSet"
+CURRENT_CLAIM_NAME="$(kubectl -n "$NAMESPACE" get statefulset "$STS" \
+  -o jsonpath='{.spec.volumeClaimTemplates[0].metadata.name}' 2>/dev/null || true)"
+
+if [[ -z "$CURRENT_CLAIM_NAME" ]]; then
+  warn "No existing StatefulSet found — this looks like a first-time clone, not a refresh."
+  CURRENT_TAG=""
+else
+  # Claim name is stage-gnp-timescaledb-data-<tag>
+  CURRENT_TAG="${CURRENT_CLAIM_NAME#stage-gnp-timescaledb-data-}"
+  ok "Current volumeTag: ${CURRENT_TAG} (PVC: ${CURRENT_CLAIM_NAME})"
+fi
+
+if [[ -z "$NEW_TAG" ]]; then
+  if [[ "$CURRENT_TAG" =~ ^v([0-9]+)$ ]]; then
+    NEW_TAG="v$(( BASH_REMATCH[1] + 1 ))"
+  else
+    NEW_TAG="v$(date -u +%Y%m%d%H%M%S)"
+  fi
+fi
+# The tag lands in a PVC name, a sed expression and a grep pattern: only
+# v<digits> is accepted (the auto-generated fallbacks above also match).
+[[ "$NEW_TAG" =~ ^v[0-9]+$ ]] || die "Invalid --tag '$NEW_TAG': expected v<digits> (e.g. v5)."
+[[ "$NEW_TAG" == "$CURRENT_TAG" ]] && die "New tag ($NEW_TAG) matches current tag — refusing to no-op-clone onto the same PVC."
+
+OLD_PVC="stage-gnp-timescaledb-data-${CURRENT_TAG}"
+NEW_PVC="stage-gnp-timescaledb-data-${NEW_TAG}"
+
+# ── Pre-flight: stage-only Liquibase changesets (read-only) ────────────────
+# The clone replaces stage's databasechangelog with prod's, so anything stage
+# ran that prod didn't is silently lost (schema AND its recorded history).
+step "Comparing stage vs prod databasechangelog"
+# Tab-separated: filenames and ids may contain '|', never a tab.
+CHANGELOG_SQL="select filename||chr(9)||id from databasechangelog order by 1"
+PROD_CHANGELOG="$(kubectl -n "$PROD_NAMESPACE" exec "$PROD_DB_TARGET" -c timescaledb -- \
+  psql -U postgres -d "$PROD_DB_NAME" -Atc "$CHANGELOG_SQL" 2>/dev/null)" \
+  || die "Could not read prod databasechangelog via $PROD_NAMESPACE/$PROD_DB_TARGET."
+STAGE_CHANGELOG=""
+STAGE_READABLE=false
+if [[ -n "$CURRENT_TAG" ]] && STAGE_CHANGELOG="$(kubectl -n "$NAMESPACE" exec "$POD" -c timescaledb -- \
+     psql -U postgres -d "$STAGE_DB_NAME" -Atc "$CHANGELOG_SQL" 2>/dev/null)"; then
+  STAGE_READABLE=true
+fi
+if [[ "$STAGE_READABLE" == "true" ]]; then
+  STAGE_ONLY="$(comm -23 <(sort <<<"$STAGE_CHANGELOG") <(sort <<<"$PROD_CHANGELOG"))"
+  STAGE_ONLY_COUNT="$(grep -c . <<<"$STAGE_ONLY" || true)"
+  if (( STAGE_ONLY_COUNT > 0 )); then
+    warn "Stage has ${STAGE_ONLY_COUNT} changeset(s) prod lacks — the clone erases them:"
+    cut -d$'\t' -f1 <<<"$STAGE_ONLY" | sort | uniq -c | sed 's/^/      /'
+    [[ "$ALLOW_STAGE_ONLY_LOSS" == "true" || "$DRY_RUN" == "true" ]] \
+      || die "Promote them to prod first, or re-run with --allow-stage-only-loss and re-apply them to stage afterwards."
+  else
+    ok "No stage-only changesets ($(grep -c . <<<"$STAGE_CHANGELOG") on stage, $(grep -c . <<<"$PROD_CHANGELOG") on prod)"
+  fi
+elif [[ -n "$CURRENT_TAG" ]]; then
+  warn "Could not read stage databasechangelog (pod scaled to zero by KEDA?)."
+  [[ "$ALLOW_STAGE_ONLY_LOSS" == "true" || "$DRY_RUN" == "true" ]] \
+    || die "Wake stage ($POD) and re-run, or pass --allow-stage-only-loss to skip the check."
+fi
+
+# Guarded: a missing release (first-time clone) must not trip set -e/pipefail.
+PRE_RUN_REVISION="$( { helm -n "$NAMESPACE" history "$RELEASE" --max 1 -o json 2>/dev/null \
+  | sed -n 's/.*"revision":\([0-9]*\).*/\1/p' | head -1; } || true)"
+[[ -n "$PRE_RUN_REVISION" ]] || warn "No helm history for $RELEASE — no rollback target if this run fails."
+
+echo ""
+echo "  ─────────────────────────────────────────────────────────"
+echo "  Plan"
+echo "  ─────────────────────────────────────────────────────────"
+echo "  Namespace:      $NAMESPACE"
+echo "  StatefulSet:    $STS  (will be deleted and recreated)"
+echo "  Old PVC:        ${OLD_PVC:-<none>}  (RETAINED — not deleted by this script)"
+echo "  New PVC:        $NEW_PVC  (fresh pg_basebackup from gnp-timescaledb.gnp)"
+echo "  KEDA:            disabled during clone, re-enabled after promotion"
+echo "  Poll timeout:   ${POLL_TIMEOUT_SECONDS}s (override with STAGE_DB_REFRESH_TIMEOUT)"
+echo "  Rollback rev:   ${PRE_RUN_REVISION:-<none>}  (helm rollback target if the run fails)"
+echo "  ─────────────────────────────────────────────────────────"
+echo ""
+warn "This takes stage's TimescaleDB (and everything pointed at stage-gnp-pgbouncer) offline for the duration of the clone."
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  info "Dry run — stopping here, no cluster changes made."
+  exit 0
+fi
+
+if [[ "$ASSUME_YES" != "true" ]]; then
+  read -r -p "Type 'yes' to proceed: " CONFIRM
+  [[ "$CONFIRM" == "yes" ]] || die "Aborted."
+fi
+
+# ── Delete the StatefulSet (PVC retained per persistentVolumeClaimRetentionPolicy) ──
+# MUTATED is set immediately before each first cluster change, so the exit
+# hint only fires once something has actually been touched.
+if [[ -n "$CURRENT_TAG" ]]; then
+  step "Deleting StatefulSet $STS (foreground — waits for pod termination)"
+  MUTATED=true
+  kubectl -n "$NAMESPACE" delete statefulset "$STS" --cascade=foreground --wait=true
+  ok "StatefulSet deleted; PVC $OLD_PVC retained"
+fi
+
+# ── Recreate with new volumeTag, KEDA off ───────────────────────────────────
+step "helm upgrade — new volumeTag=$NEW_TAG, keda.enabled=false"
+MUTATED=true
+helm upgrade --install "$RELEASE" "$CHART_DIR" \
+  --namespace "$NAMESPACE" --create-namespace \
+  --set "clone.volumeTag=${NEW_TAG}" \
+  --set "keda.enabled=false" \
+  --wait --timeout 120m
+ok "StatefulSet recreated on PVC $NEW_PVC"
+
+# ── Poll for promotion ──────────────────────────────────────────────────────
+step "Waiting for clone + promotion (marker: $MARKER)"
+ELAPSED=0
+while true; do
+  if kubectl -n "$NAMESPACE" exec "$POD" -- test -f "$MARKER" 2>/dev/null; then
+    ok "Promotion marker present — clone complete"
+    break
+  fi
+  PROMOTE_ERR="$(kubectl -n "$NAMESPACE" exec "$POD" -c timescaledb -- cat "$ERRFILE" 2>/dev/null || true)"
+  if [[ -n "$PROMOTE_ERR" ]]; then
+    die "promote.sh reported: ${PROMOTE_ERR} — fix it, then restart the pod (kubectl -n $NAMESPACE delete pod $POD) to re-run promotion."
+  fi
+  if (( ELAPSED >= POLL_TIMEOUT_SECONDS )); then
+    die "Timed out after ${POLL_TIMEOUT_SECONDS}s waiting for promotion. Check: kubectl -n $NAMESPACE logs $POD -c timescaledb"
+  fi
+  info "Still cloning/catching up (${ELAPSED}s elapsed)..."
+  sleep "$POLL_INTERVAL_SECONDS"
+  ELAPSED=$(( ELAPSED + POLL_INTERVAL_SECONDS ))
+done
+
+# ── The clone's replication slot must be gone from PRODUCTION ───────────────
+# A leftover stage_clone slot pins WAL on the prod primary.
+step "Checking prod for a leftover stage_clone replication slot"
+SLOT_LEFT="$(kubectl -n "$PROD_NAMESPACE" exec "$PROD_DB_TARGET" -c timescaledb -- \
+  psql -U postgres -d "$PROD_DB_NAME" -Atc "select count(*) from pg_replication_slots where slot_name = 'stage_clone'" 2>/dev/null || echo "?")"
+if [[ "$SLOT_LEFT" == "0" ]]; then
+  ok "No stage_clone slot on prod"
+else
+  die "Prod still has the stage_clone replication slot (or it could not be checked: '$SLOT_LEFT'). Drop it on prod: SELECT pg_drop_replication_slot('stage_clone');"
+fi
+
+# ── Re-enable KEDA ───────────────────────────────────────────────────────────
+step "helm upgrade — keda.enabled=true"
+helm upgrade --install "$RELEASE" "$CHART_DIR" \
+  --namespace "$NAMESPACE" --create-namespace \
+  --set "clone.volumeTag=${NEW_TAG}" \
+  --set "keda.enabled=true" \
+  --wait --timeout 5m
+ok "KEDA scale-to-zero re-enabled"
+COMPLETED=true
+
+# ── Sync the repo's values.yaml to match the now-running volumeTag ─────────
+# (a working-tree edit only — this script never commits; see
+# feedback_no_auto_commits. Review the diff and commit yourself.)
+# Matches ANY current value: the repo file can lag the cluster (it said "v1"
+# while v3 was live), so keying on CURRENT_TAG silently missed.
+step "Updating helm/stage-gnp-timescaledb/values.yaml volumeTag to match cluster"
+sed -i.bak -E "s/^([[:space:]]*volumeTag:[[:space:]]*)\"[^\"]*\"/\1\"${NEW_TAG}\"/" "$CHART_DIR/values.yaml" \
+  && rm -f "$CHART_DIR/values.yaml.bak"
+if grep -qE "^[[:space:]]*volumeTag:[[:space:]]*\"${NEW_TAG}\"" "$CHART_DIR/values.yaml"; then
+  ok "values.yaml volumeTag = \"${NEW_TAG}\""
+else
+  warn "values.yaml volumeTag NOT updated — set clone.volumeTag to \"${NEW_TAG}\" by hand, or the next helm upgrade re-points stage at the wrong PVC."
+fi
+
+echo ""
+echo -e "${GRN}Stage TimescaleDB refreshed${NC}"
+echo -e "  New volumeTag: ${NEW_TAG}"
+echo -e "  Old PVC (retained, not deleted): ${OLD_PVC:-<none>}"
+echo ""
+echo -e "  Verify: kubectl -n $NAMESPACE exec $POD -- psql -U postgres -c '\\l' | grep gnp-stage-db"
+if [[ -n "$CURRENT_TAG" ]]; then
+  echo -e "  Once verified, reclaim old storage manually:"
+  echo -e "    kubectl -n $NAMESPACE delete pvc ${OLD_PVC}"
+fi
