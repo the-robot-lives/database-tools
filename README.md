@@ -105,7 +105,9 @@ prod→stage clone (Keith directive 2026-12-29; QA login spec by gnp-qa-1):
    without its own password. Tokens are NOT seeded; first login issues them.
 4. Mail safety (Selvage 2026-12-30; go-api `internal/mail` reads these rows):
    `app_setting` `email.recipient_domains` forced to the fixed stage allowlist
-   (our own + partner test domains — knob `STAGE_DB_OVERRIDES_MAIL_DOMAINS`),
+   — only `greatnonprofits.org` and `noizu.com` (the only domains we can
+   vouch for; the live stage list also carried four others — knob
+   `STAGE_DB_OVERRIDES_MAIL_DOMAINS` passes extras explicitly),
    `email.cc_rules` emptied, and every cloned `email_outbox` row in
    `queued`/`sending` marked `cancelled` — so stage never replays production
    mail, not even to our inboxes. Production's recipient list must never carry

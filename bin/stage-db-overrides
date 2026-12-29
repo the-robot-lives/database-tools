@@ -82,13 +82,17 @@ PROD_DB_NAME="gnp-prod-db"
 NAMESPACE="gnp-staging"
 POD="stage-gnp-timescaledb-0"
 KUBECTL_CONTEXT="${STAGE_DB_OVERRIDES_KUBECTL_CONTEXT:-gnp}"
-# Stage allowlist for email.recipient_domains (json array of domains). This is
-# the list observed live on stage 2026-12-30 (set by the go-api mail lane) —
-# our own + partner test domains only. It is deliberately NOT prod's list.
+# Stage allowlist for email.recipient_domains (json array of domains).
+# Deliberately minimal (Selvage 2026-12-30): only domains we can vouch for —
+# GNP's own and Noizu's. The live stage list observed 2026-12-30 also carried
+# communityconnectlabs.com, communitycx.co, titan47.com and therobotlives.com
+# (set by the go-api mail lane); those are NOT defaults — pass them explicitly
+# via STAGE_DB_OVERRIDES_MAIL_DOMAINS if wanted. Prod's list must never
+# survive a clone.
 # NOTE: the default is held in a single-quoted var — an inline
 # `${VAR:-["…"]}` default would have its inner double quotes stripped by
 # quote removal during expansion (verified: bash yields `[a.com,b.org]`).
-STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT='["noizu.com","greatnonprofits.org","communityconnectlabs.com","communitycx.co","titan47.com","therobotlives.com"]'
+STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT='["greatnonprofits.org","noizu.com"]'
 MAIL_DOMAINS_JSON="${STAGE_DB_OVERRIDES_MAIL_DOMAINS:-$STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT}"
 
 MODE="plan"          # plan | apply | check
@@ -361,7 +365,7 @@ PY
 STAFF_EMAIL="${STAGE_DB_OVERRIDES_STAFF_EMAIL:-stage-test-staff@stage-test.greatnonprofits.org}"
 SUPERADMIN_EMAIL="${STAGE_DB_OVERRIDES_SUPERADMIN_EMAIL:-stage-test-superadmin@stage-test.greatnonprofits.org}"
 MANAGER_EMAIL="${STAGE_DB_OVERRIDES_MANAGER_EMAIL:-stage-test-org-manager@stage-test.greatnonprofits.org}"
-MANAGER_ORG_ID="${STAGE_DB_OVERRIDES_MANAGER_ORG_ID:-996247543}"  # Vet Tix Foundation (EIN 20-5061881)
+MANAGER_ORG_ID="${STAGE_DB_OVERRIDES_MANAGER_ORG_ID:-996247543}"  # Vet Tix Foundation (EIN 26-2291955; QA correction 2026-12-30 — 20-5061881 is GNP's own DAF EIN, stage org 93)
 # Staff role id: explicit override, else lowest active role with id<>1 at apply
 # time (id 1 = super-admin; the staff login must exercise role gating).
 STAFF_ROLE_ID="${STAGE_DB_OVERRIDES_STAFF_ROLE_ID:-}"
