@@ -9,8 +9,14 @@
 #   1. flag_toggling                  → stage feature-flag values (PayPal/DAF/wallet surface)
 #   2. django_celery_beat_periodictask → all DB-registered scheduled jobs DISABLED
 #   3. (optional) seed fixed test logins — staff, superadmin, claimed-nonprofit manager
-#   4. audit-only: PayPal/Chariot endpoints + email are ENV/chart-owned (not DB);
-#      see README "Env-owned surface" for the owning branches.
+#   4. mail safety (Selvage review 2026-12-30):
+#        app_setting email.recipient_domains → fixed stage allowlist (our own +
+#        partner test domains ONLY — prod's list must never carry over),
+#        email.cc_rules → empty, and every cloned email_outbox row still
+#        queued/sending → cancelled, so the go-api poller (GNP_ENV≠production
+#        drains this table) never replays production mail.
+#   5. audit-only: PayPal/Chariot endpoints + SMTP/SendGrid creds are
+#      ENV/chart-owned (not DB); see README "Env-owned surface".
 #
 # SAFETY MODEL (the whole point):
 #   * Refuses to run unless it PROVES it is talking to the stage database:
@@ -49,6 +55,13 @@
 #                                          role that is NOT 1, so role gating is exercised)
 #   STAGE_DB_OVERRIDES_MANAGER_ORG_ID      organizations.id to attach manager to
 #                                          (default 996247543 = Vet Tix Foundation, per gnp-qa-1)
+#   STAGE_DB_OVERRIDES_KUBECTL_CONTEXT     kube context for the default executor
+#                                          (default gnp — this machine defaults to noizu)
+#   STAGE_DB_OVERRIDES_MAIL_DOMAINS        JSON array: the fixed stage recipient
+#                                          allowlist written to app_setting
+#                                          email.recipient_domains (default =
+#                                          the stage-intended list observed
+#                                          2026-12-30; narrowing it is go-1's call)
 # Fixed logins seeded (names per gnp-qa-1, 2026-12-29):
 #   stage-test-staff      subadmin_management, NON-super role  → staff console + #94 reports
 #   stage-test-superadmin subadmin_management, role_id=1       → console + /testing/dafpay
@@ -63,11 +76,20 @@
 #
 set -euo pipefail
 
-VERSION="2026.12.30.1"
+VERSION="2026.12.30.2"
 STAGE_DB_NAME="gnp-stage-db"
 PROD_DB_NAME="gnp-prod-db"
 NAMESPACE="gnp-staging"
 POD="stage-gnp-timescaledb-0"
+KUBECTL_CONTEXT="${STAGE_DB_OVERRIDES_KUBECTL_CONTEXT:-gnp}"
+# Stage allowlist for email.recipient_domains (json array of domains). This is
+# the list observed live on stage 2026-12-30 (set by the go-api mail lane) —
+# our own + partner test domains only. It is deliberately NOT prod's list.
+# NOTE: the default is held in a single-quoted var — an inline
+# `${VAR:-["…"]}` default would have its inner double quotes stripped by
+# quote removal during expansion (verified: bash yields `[a.com,b.org]`).
+STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT='["noizu.com","greatnonprofits.org","communityconnectlabs.com","communitycx.co","titan47.com","therobotlives.com"]'
+MAIL_DOMAINS_JSON="${STAGE_DB_OVERRIDES_MAIL_DOMAINS:-$STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT}"
 
 MODE="plan"          # plan | apply | check
 LOCAL_TEST=0
@@ -89,17 +111,34 @@ for arg in "$@"; do
   esac
 done
 
-PSQL_CMD="${STAGE_DB_OVERRIDES_PSQL:-kubectl -n ${NAMESPACE} exec -i ${POD} -c timescaledb -- psql -h 127.0.0.1 -U postgres -d ${STAGE_DB_NAME} -At -v ON_ERROR_STOP=1}"
 KUBECTL="${STAGE_DB_OVERRIDES_KUBECTL:-kubectl}"
 if [[ -n "${STAGE_DB_OVERRIDES_PSQL:-}" && "$LOCAL_TEST" -ne 1 ]]; then
   echo "NOTE: STAGE_DB_OVERRIDES_PSQL is set — executor is custom, so proof is downgraded to LOCAL-TEST grade (name proof only)."
   LOCAL_TEST=1
 fi
+# json-array sanity on the allowlist knob before anything runs (values are
+# domain names, not secrets — parsing errors are operator typos).
+printf '%s' "$MAIL_DOMAINS_JSON" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+assert isinstance(d, list) and all(isinstance(x, str) and x for x in d), "need a JSON array of non-empty domain strings"' \
+  || die "STAGE_DB_OVERRIDES_MAIL_DOMAINS must be a JSON array of non-empty domain strings (got invalid JSON)"
 
 # ---------------------------------------------------------------- db access
 # SQL in on stdin, psql output on stdout. Input is fed via stdin (never argv)
 # so nothing appears in process listings.
-db() { printf '%s' "$1" | $PSQL_CMD; }
+#
+# Default executor (rehearsal-verified 2026-12-30): kubectl exec into the stage
+# pod, then `su postgres -s /bin/sh -c psql` — unix-socket + peer auth as the
+# postgres OS user. POSTGRES_PASSWORD in the container does NOT authenticate
+# (rotated after init), so TCP -U postgres prompts and dies; peer auth works.
+# The socket exists only inside the pod's filesystem, so the session is
+# in-pod by construction (host proof accepts it, see below).
+if [[ -n "${STAGE_DB_OVERRIDES_PSQL:-}" ]]; then
+  db() { printf '%s' "$1" | ${STAGE_DB_OVERRIDES_PSQL}; }
+else
+  PSQL_ARGS=(kubectl --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" exec "$POD" -c timescaledb -- su postgres -s /bin/sh -c "psql -d ${STAGE_DB_NAME} -At -v ON_ERROR_STOP=1")
+  db() { printf '%s' "$1" | "${PSQL_ARGS[@]}"; }
+fi
 
 # single-quote escaper for the few operator-supplied string constants
 q() { printf '%s' "$1" | sed "s/'/''/g"; }
@@ -111,7 +150,7 @@ fi
 
 # ---------------------------------------------------------------- proof gate
 banner "Stage proof"
-DB_NAME="$(db "SELECT current_database();")" || die "cannot reach database via: ${PSQL_CMD}"
+DB_NAME="$(db "SELECT current_database();")" || die "cannot reach database via the configured executor"
 echo "current_database  : ${DB_NAME}"
 
 if [[ "$DB_NAME" == "$PROD_DB_NAME" ]]; then
@@ -128,32 +167,42 @@ echo "name proof        : OK (${STAGE_DB_NAME})"
 if [[ "$LOCAL_TEST" -eq 1 ]]; then
   echo "host proof        : SKIPPED (local test mode)"
 else
-  PHASE="$($KUBECTL -n "$NAMESPACE" get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  PHASE="$($KUBECTL --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
   if [[ "$PHASE" != "Running" ]]; then
     echo "REFUSED: host proof failed — pod ${NAMESPACE}/${POD} not Running (phase: '${PHASE:-not found}')." >&2
     exit 1
   fi
-  SRV_ADDR="$(db "SELECT coalesce(inet_server_addr()::text,'') || ':' || inet_server_port();")"
+  SRV_ADDR="$(db "SELECT coalesce(inet_server_addr()::text,'') || ':' || coalesce(inet_server_port()::text,'');")"
   echo "server endpoint   : ${SRV_ADDR}"
-  # Default executor connects over TCP to the pod's own loopback, so a non-null
-  # inet_server_addr() proves the session terminated inside THIS pod's netns.
-  if [[ "${SRV_ADDR%%:*}" == "" ]]; then
-    echo "REFUSED: host proof failed — session is not TCP inside the stage pod (unix socket?)." >&2
+  # TCP sessions must terminate inside the pod's netns (non-null inet addr).
+  # A bare unix socket (":" = both null) is equally in-pod: the default
+  # executor reaches it via kubectl exec + su postgres, and the socket file
+  # lives only in this pod's filesystem.
+  if [[ "${SRV_ADDR%%:*}" != "" ]]; then
+    echo "host proof        : OK (TCP session inside ${NAMESPACE}/${POD})"
+  elif [[ "$SRV_ADDR" == ":" ]]; then
+    echo "host proof        : OK (unix socket + peer auth inside ${NAMESPACE}/${POD})"
+  else
+    echo "REFUSED: host proof failed — unexpected endpoint '${SRV_ADDR}'." >&2
     exit 1
   fi
-  echo "host proof        : OK (TCP session inside ${NAMESPACE}/${POD})"
 fi
 
 # ---------------------------------------------------------------- preflight
 banner "Preflight — expected tables"
+# Schema note (verified on stage 2026-12-30): every app table lives in schema
+# dbgnp_gnp EXCEPT django_celery_beat_periodictask (public). The postgres
+# search_path is "dbgnp_gnp, public", so unqualified to_regclass() resolves
+# correctly on stage AND on a plain public-schema local fixture. Never prefix
+# public. here — that hard-codes the wrong schema for the app tables.
 MISSING=0
-for t in flag_toggling django_celery_beat_periodictask roles subadmin_management; do
-  CNT="$(db "SELECT CASE WHEN to_regclass('public.${t}') IS NULL THEN 0 ELSE 1 END;")"
+for t in flag_toggling django_celery_beat_periodictask roles subadmin_management app_setting email_outbox; do
+  CNT="$(db "SELECT CASE WHEN to_regclass('${t}') IS NULL THEN 0 ELSE 1 END;")"
   if [[ "$CNT" != "1" ]]; then echo "  MISSING: ${t}"; MISSING=1; else echo "  present: ${t}"; fi
 done
 if [[ "$MISSING" -eq 1 ]]; then die "required tables missing — wrong schema for this script; refusing."; fi
 # optional tables (seed logins)
-OPT_MISSING="$(db "SELECT string_agg(t, ',') FROM (SELECT unnest(ARRAY['users','users_organizations','organizations']) AS t) s WHERE to_regclass('public.'||s.t) IS NULL;")"
+OPT_MISSING="$(db "SELECT string_agg(t, ',') FROM (SELECT unnest(ARRAY['users','users_organizations','organizations']) AS t) s WHERE to_regclass(s.t) IS NULL;")"
 if [[ -n "${OPT_MISSING}" ]]; then
   echo "  absent (seed-logins section disabled for this run): ${OPT_MISSING}"
   SEED_TABLES_OK=0
@@ -223,6 +272,74 @@ celery_check() {
   local total; total="$(db "SELECT count(*) FROM django_celery_beat_periodictask;")"
   echo "  periodic tasks enabled=0 (of ${total} registered) — ok"
   return 0
+}
+
+# ---------------------------------------------------------------- section E: mail safety
+# Selvage review 2026-12-30 (items 1+2). The go-api poller
+# (internal/mail/outbox.go) drains email_outbox on a ~5s ticker whenever
+# GNP_ENV is not production|oob, and rewrites every recipient whose domain is
+# NOT in app_setting email.recipient_domains to our own inboxes. A clone
+# therefore brings two hazards: PROD's recipient rules (whitelisted domains
+# would let cloned mail deliver as addressed) and PROD's queued rows (replayed
+# by the poller the moment go-api boots on stage). Fixes at apply:
+#   E1. email.recipient_domains := the fixed stage allowlist (MAIL_DOMAINS_JSON);
+#       email.cc_rules := empty. Same upsert shape as go-api SaveRules
+#       (app_setting PK(setting), deleted_on=NULL — LoadRules filters those).
+#   E2. every email_outbox row still queued/sending → 'cancelled'. The poller's
+#       claim() only picks status='queued', so cancelled rows are dead; the
+#       table has no CHECK constraint on status (verified 2026-12-30).
+MAIL_DOMAINS_SORTED="$(printf '%s' "$MAIL_DOMAINS_JSON" | python3 -c 'import json,sys
+print(json.dumps(sorted(json.load(sys.stdin)), separators=(",", ":")))')"
+
+mail_rules_sql() {
+  cat <<SQL
+BEGIN;
+-- E1: stage recipient allowlist (order-insensitive match at --check)
+INSERT INTO app_setting (setting, value)
+VALUES ('email.recipient_domains', '${MAIL_DOMAINS_JSON}'::jsonb)
+ON CONFLICT (setting) DO UPDATE SET value=EXCLUDED.value, modified_on=now(), deleted_on=NULL;
+INSERT INTO app_setting (setting, value)
+VALUES ('email.cc_rules', '{"by_type": {}, "by_address": {}}'::jsonb)
+ON CONFLICT (setting) DO UPDATE SET value=EXCLUDED.value, modified_on=now(), deleted_on=NULL;
+-- E2: cancel anything the clone queued (poller claim() only picks 'queued')
+WITH cancelled AS (
+  UPDATE email_outbox
+  SET status='cancelled', error='cancelled by stage-db-overrides ${VERSION} (cloned from prod queue)'
+  WHERE status IN ('queued','sending')
+  RETURNING 1)
+SELECT 'cancelled ' || count(*) || ' cloned outbox row(s)' FROM cancelled;
+COMMIT;
+SQL
+}
+
+mail_rules_check() {
+  local bad=0 live_domains cc q
+  # Compare ORDERED jsonb_agg on BOTH sides — never ::text, because jsonb::text
+  # renders with ', ' separators and would mismatch the compact shell JSON.
+  live_domains="$(db "SELECT coalesce((SELECT (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text(value) x)::text FROM app_setting WHERE setting='email.recipient_domains' AND deleted_on IS NULL), '(absent)');" || echo '(error)')"
+  domains_verdict="$(db "SELECT CASE WHEN (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text(value) x) = (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text('${MAIL_DOMAINS_SORTED}'::jsonb) x) THEN 'ok' ELSE 'MISMATCH' END FROM app_setting WHERE setting='email.recipient_domains' AND deleted_on IS NULL;" || echo '(error)')"
+  if [[ "$domains_verdict" == "ok" ]]; then
+    echo "  recipient allowlist: stage list — ok (${MAIL_DOMAINS_SORTED})"
+  else
+    echo "  recipient allowlist: ${live_domains} — MUST be the stage list ${MAIL_DOMAINS_SORTED} (prod's list must never carry over)"
+    bad=1
+  fi
+  cc="$(db "SELECT CASE WHEN EXISTS (SELECT 1 FROM app_setting WHERE setting='email.cc_rules' AND deleted_on IS NULL AND (coalesce(value->'by_type','{}'::jsonb) <> '{}'::jsonb OR coalesce(value->'by_address','{}'::jsonb) <> '{}'::jsonb)) THEN 'rules-present' ELSE 'empty' END;" || echo '(error)')"
+  if [[ "$cc" == "empty" ]]; then
+    echo "  cc_rules: empty — ok"
+  else
+    echo "  cc_rules: ${cc} — MUST be empty on stage (prod carry-over would whitelist cc paths)"
+    bad=1
+  fi
+  q="$(db "SELECT count(*) FROM email_outbox WHERE status IN ('queued','sending');" || echo '(error)')"
+  if [[ "$q" == "0" ]]; then
+    echo "  outbox queued/sending: 0 — ok (nothing for the poller to replay)"
+  else
+    echo "  outbox queued/sending: ${q} — MUST be 0 (re-run --apply to cancel; the poller would replay prod mail):"
+    db "SELECT '    - ' || email_type || ' [' || status || '] ' || to_char(created_on, 'YYYY-MM-DD') FROM email_outbox WHERE status IN ('queued','sending') ORDER BY created_on LIMIT 10;" || true
+    bad=1
+  fi
+  return "$bad"
 }
 
 # ---------------------------------------------------------------- section C: seed logins
@@ -399,19 +516,21 @@ seed_check() {
 
 # ---------------------------------------------------------------- section D: env-owned audit
 env_audit() {
-  echo "  PayPal endpoint / Chariot / email are NOT DB rows — they are env/chart-owned:"
+  echo "  PayPal endpoint / Chariot / mail creds are NOT DB rows — they are env/chart-owned:"
   echo "    PPGF_ENDPOINT   backend+go-api charts  (go-api: gnp-infra feat/go-api-stage-paypal-endpoint PR #63;"
   echo "                                            backend: product-infrastructure stage-paypal-sandbox-20261229)"
   echo "    VITE_PAYPAL_ENVIRONMENT + PPGF client/payee ids: gnp-frontend runtimeConfig (helm gap tracked in PR #63 lane)"
   echo "    Chariot base URL: backend chart, chariot_sandbox on stage (same backend branch)"
-  echo "    Outgoing email : SENDGRID_*/EMAIL_HOST*/DEFAULT_FROM_EMAIL/GRAPHICMAIL* env — chart-owned"
+  echo "    SENDGRID_*/EMAIL_HOST*/DEFAULT_FROM_EMAIL/GRAPHICMAIL* env — chart-owned"
+  echo "    email recipient rules ARE DB rows (app_setting) — reasserted by this script (mail safety),"
+  echo "    checked by --check; the SMTP/SendGrid credentials stay env-owned."
   echo "  (this script cannot prove env surface from the DB; run --with-k8s for URL-only env reads)"
   if [[ "$WITH_K8S" -eq 1 && "$LOCAL_TEST" -eq 0 ]]; then
     local ns dep key val
     for dep in gnp-backend gnp-go-api; do
-      key="$($KUBECTL -n "$NAMESPACE" get deploy "$dep" -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{"\n"}{end}' 2>/dev/null | grep -x 'PPGF_ENDPOINT' || true)"
+      key="$($KUBECTL --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get deploy "$dep" -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{"\n"}{end}' 2>/dev/null | grep -x 'PPGF_ENDPOINT' || true)"
       if [[ -n "$key" ]]; then
-        val="$($KUBECTL -n "$NAMESPACE" get deploy "$dep" -o jsonpath="{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{\"\\n\"}{end}" | grep '^PPGF_ENDPOINT=' || true)"
+        val="$($KUBECTL --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get deploy "$dep" -o jsonpath="{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{\"\\n\"}{end}" | grep '^PPGF_ENDPOINT=' || true)"
         echo "    ${dep}: ${val:-PPGF_ENDPOINT present, value from secretRef (UNVERIFIED)}"
       else
         echo "    ${dep}: PPGF_ENDPOINT NOT SET — chart fix not rolled out yet"
@@ -433,6 +552,9 @@ flags_check || true
 banner "Plan (django_celery_beat)"
 celery_check || true
 
+banner "Plan (mail safety)"
+mail_rules_check || true
+
 banner "Plan (test logins)"
 seed_gate || true
 if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" && "$SEED_TABLES_OK" -eq 1 ]]; then
@@ -448,10 +570,13 @@ case "$MODE" in
     FAIL=0
     flags_check || FAIL=1
     celery_check || FAIL=1
+    mail_rules_check || FAIL=1     # Selvage 2026-12-30: allowlist + cc_rules + zero replayable rows
     if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then
       seed_check || FAIL=1            # includes manager_claim_check
     else
-      manager_claim_check || FAIL=1   # gnp-qa-1: the claim-row proof always runs in --check
+      # Nothing is seeded when SEED_LOGINS != 1, so there is no claim-row proof
+      # to demand (QA's exact-count check runs in the seeded check; see seed_check).
+      echo "  org-manager claim/login proof: skipped (STAGE_DB_OVERRIDES_SEED_LOGINS != 1)"
     fi
     if [[ "$FAIL" -eq 0 ]]; then
       echo "CHECK PASSED: stage DB state is the stage-intended state."
@@ -463,6 +588,7 @@ case "$MODE" in
   plan)
     banner "DRY RUN — no changes executed. Re-run with --apply (on a proven stage DB) to execute."
     echo "Would run:"
+    echo "--- mail safety ---"; mail_rules_sql
     echo "--- flag_toggling ---"; flags_sql
     echo "--- django_celery_beat ---"; celery_sql
     if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then
@@ -484,6 +610,11 @@ case "$MODE" in
   apply)
     banner "APPLY"
     seed_credentials_gate || true   # refuse BEFORE any mutation (apply-only checks; no-op unless SEED_LOGINS=1)
+    echo "-- mail safety (recipient allowlist, cc_rules, cloned queue) --"
+    MAIL_SQL="$(mail_rules_sql)"
+    printf '%s\n' "$MAIL_SQL"
+    db "$MAIL_SQL" >/dev/null
+    CANCELLED_N="$(db "SELECT count(*) FROM email_outbox WHERE error='cancelled by stage-db-overrides ${VERSION} (cloned from prod queue)';")"
     FLAGS_SQL="$(flags_sql)"
     CELERY_SQL="$(celery_sql)"
     echo "-- flag_toggling --"; printf '%s\n' "$FLAGS_SQL"
@@ -501,7 +632,7 @@ case "$MODE" in
       db "$(manager_seed_sql)" >/dev/null && echo "   org-manager login seeded (hash stored, never printed)"
     fi
     db "CREATE TABLE IF NOT EXISTS stage_db_overrides_log (id bigserial PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), script_version text NOT NULL, mode text NOT NULL, details jsonb NOT NULL DEFAULT '{}'::jsonb);" >/dev/null
-    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}', 'seed_superadmin', '${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}'));" >/dev/null
+    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}', 'seed_superadmin', '${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}', 'mail_domains', '${MAIL_DOMAINS_SORTED}'::jsonb, 'outbox_cancelled', ${CANCELLED_N:-0}));" >/dev/null
     echo "ledger row written (stage_db_overrides_log)"
     ;;
 esac

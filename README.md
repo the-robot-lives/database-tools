@@ -103,17 +103,29 @@ prod→stage clone (Keith directive 2026-12-29; QA login spec by gnp-qa-1):
    The super-admin login is OPT-IN (`STAGE_DB_OVERRIDES_SEED_SUPERADMIN=1`,
    off by default — Keith approved staff + manager only) and refuses to run
    without its own password. Tokens are NOT seeded; first login issues them.
-4. Audit-only: PayPal/Chariot endpoints and outgoing email are ENV/chart-owned,
-   not DB rows (`--with-k8s` additionally reads `PPGF_ENDPOINT` off the stage
-   deployments, URLs only).
+4. Mail safety (Selvage 2026-12-30; go-api `internal/mail` reads these rows):
+   `app_setting` `email.recipient_domains` forced to the fixed stage allowlist
+   (our own + partner test domains — knob `STAGE_DB_OVERRIDES_MAIL_DOMAINS`),
+   `email.cc_rules` emptied, and every cloned `email_outbox` row in
+   `queued`/`sending` marked `cancelled` — so stage never replays production
+   mail, not even to our inboxes. Production's recipient list must never carry
+   over; `--check` fails on anything else.
+5. Audit-only: PayPal/Chariot endpoints and outgoing email credentials are
+   ENV/chart-owned, not DB rows (`--with-k8s` additionally reads
+   `PPGF_ENDPOINT` off the stage deployments, URLs only).
 
 Safety model: refuses to run unless it proves the target is `gnp-stage-db`
-(name proof via `current_database()`; host proof = psql over TCP *inside* pod
-`gnp-staging/stage-gnp-timescaledb-0` + pod Running). A custom
-`STAGE_DB_OVERRIDES_PSQL` executor downgrades proof to LOCAL-TEST grade
-(name proof only) for throwaway local DBs — `--prod` is never accepted and
-`gnp-prod-db` is refused outright. Dry run is the default; `--apply` runs all
-mutations in one transaction and writes a `stage_db_overrides_log` ledger row.
+(name proof via `current_database()`; host proof = kubectl exec of psql inside
+pod `gnp-staging/stage-gnp-timescaledb-0` over its unix socket with peer auth
+— the container's `POSTGRES_PASSWORD` is rotated and does NOT authenticate
+over TCP). Default kubectl context `gnp` (knob
+`STAGE_DB_OVERRIDES_KUBECTL_CONTEXT`; this machine's default context is
+`noizu`). A custom `STAGE_DB_OVERRIDES_PSQL` executor downgrades proof to
+LOCAL-TEST grade (name proof only) for throwaway local DBs — `--prod` is
+never accepted and `gnp-prod-db` is refused outright. Dry run is the default;
+`--apply` runs all mutations in one transaction and writes a
+`stage_db_overrides_log` ledger row (flags, seed bits, `mail_domains`,
+`outbox_cancelled`).
 
 Credentials: passwords arrive via env only (`STAGE_DB_OVERRIDES_{STAFF,SUPERADMIN,MANAGER}_PASSWORD`),
 exported by the operator from the secrets store; the repo carries env names,
@@ -129,10 +141,21 @@ org-manager claim state (gnp-qa-1 2026-12-30: `users_organizations` must hold
 EXACTLY one `approved=1,display=1` row for manager × org `996247543` — the
 table has no unique constraint and duplicates double-count in `is_claimed`).
 
-Tested on a throwaway local Postgres only (fixture flags/celery/roles/logins,
-idempotent re-apply, prod-name refusal, name-mismatch refusal, missing-password
-gate, role-1 refusal, preview redaction, superadmin opt-in refusal mutating
-nothing, duplicate-claim-row check failure, ledger `seed_superadmin` bit). Not
-yet run against a real stage clone — that rehearsal is Keith's, with real
-PayPal sandbox keys.
+Schema note: on stage ALL app tables live in schema `dbgnp_gnp` (only
+`django_celery_beat_periodictask` is in `public`); `search_path` resolves
+unqualified names on both stage and a `public`-schema local fixture, so the
+SQL is written unqualified throughout.
+
+Tested on a throwaway local Postgres only (fixture flags/celery/roles/logins
+plus mail tables with a prod-sim carryover — donor-domain allowlist,
+non-empty `cc_rules`, 2 replayable outbox rows + 1 `sent` row: plan shows the
+3 mail mismatches; apply replaces the allowlist order-insensitively, empties
+`cc_rules`, cancels exactly the 2 replayable rows and leaves `sent` alone;
+`--check` green after apply; invalid `STAGE_DB_OVERRIDES_MAIL_DOMAINS` JSON
+refused; missing-password gate refuses BEFORE any mutation; idempotent
+re-apply; prod-name refusal; name-mismatch refusal; role-1 refusal; preview
+redaction; superadmin opt-in refusal mutating nothing; seeded check green;
+duplicate-claim-row check failure; ledger `mail_domains`+`outbox_cancelled`
+bits). Not yet run against a real stage clone — that rehearsal is Keith's,
+with real PayPal sandbox keys.
 
