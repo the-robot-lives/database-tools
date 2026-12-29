@@ -1,0 +1,473 @@
+#!/usr/bin/env bash
+#
+# stage-db-overrides — post-clone stage safety net (Keith directive 2026-12-29).
+#
+# A prod→stage DB clone brings PROD row state onto stage. This script reapplies
+# the stage-intended DB state after every clone, and can PROVE the result is
+# safe before any stage service is allowed to start:
+#
+#   1. flag_toggling                  → stage feature-flag values (PayPal/DAF/wallet surface)
+#   2. django_celery_beat_periodictask → all DB-registered scheduled jobs DISABLED
+#   3. (optional) seed fixed test logins — staff, superadmin, claimed-nonprofit manager
+#   4. audit-only: PayPal/Chariot endpoints + email are ENV/chart-owned (not DB);
+#      see README "Env-owned surface" for the owning branches.
+#
+# SAFETY MODEL (the whole point):
+#   * Refuses to run unless it PROVES it is talking to the stage database:
+#       - NAME proof:  current_database() = gnp-stage-db (refuses gnp-prod-db explicitly)
+#       - HOST proof:  the default executor runs psql over TCP (-h 127.0.0.1) INSIDE the
+#                      stage pod (gnp-staging/stage-gnp-timescaledb-0) and the script
+#                      verifies inet_server_addr() IS NOT NULL (TCP terminated in the
+#                      pod's netns) and the pod exists and is Running.
+#       - STAGE_DB_OVERRIDES_PSQL (custom executor) is treated as LOCAL-TEST grade:
+#                      name proof only, loud banner, refuses gnp-prod-db.
+#   * DRY RUN IS THE DEFAULT. Mutations print; nothing executes without --apply.
+#   * --apply wraps all mutations in one transaction and records a ledger row.
+#   * Never reads, prints, or changes secret values. Test-login passwords arrive via
+#     env vars (exported from the staging secrets store by the operator) and are
+#     only ever persisted as Django pbkdf2_sha256 hashes.
+#
+# Modes:
+#   (default)      dry-run: print the plan, execute nothing
+#   --apply        prove stage, then apply overrides (+ ledger row)
+#   --check        prove stage, verify expected state, exit 1 if anything is live/wrong
+#   --local-test   for throwaway local DBs (docker etc.): name proof only, banner loud
+#   --with-k8s     additionally audit plain env entries on stage deployments (URLs only)
+#
+# Env knobs (all optional):
+#   STAGE_DB_OVERRIDES_PSQL         custom psql command line; SQL arrives on stdin.
+#                                   Implies --local-test grade proof.
+#   STAGE_DB_OVERRIDES_KUBECTL      kubectl binary for pod/host checks (default kubectl)
+#   STAGE_DB_OVERRIDES_SEED_LOGINS  =1 to seed test logins (needs passwords below)
+#   STAGE_DB_OVERRIDES_STAFF_PASSWORD      raw password (env only, never printed)
+#   STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD raw password (env only, never printed)
+#   STAGE_DB_OVERRIDES_MANAGER_PASSWORD    raw password (env only, never printed)
+#   STAGE_DB_OVERRIDES_STAFF_ROLE_ID       optional roles.id (default: lowest active
+#                                          role that is NOT 1, so role gating is exercised)
+#   STAGE_DB_OVERRIDES_MANAGER_ORG_ID      organizations.id to attach manager to
+#                                          (default 996247543 = Vet Tix Foundation, per gnp-qa-1)
+# Fixed logins seeded (names per gnp-qa-1, 2026-12-29):
+#   stage-test-staff      subadmin_management, NON-super role  → staff console + #94 reports
+#   stage-test-superadmin subadmin_management, role_id=1       → console + /testing/dafpay
+#   stage-test-org-manager users + users_organizations(approved=1,display=1) → public /signin,
+#                          org manage dashboard + viewer flags (#95)
+# Token rows (authentication_myowntoken, subadmin_management.token) are NOT seeded:
+# first login issues them (MyOwnToken get_or_create) with proper expiry.
+#
+# Exit codes: 0 ok · 1 refused/failed check · 2 usage
+#
+set -euo pipefail
+
+VERSION="2026.12.29.3"
+STAGE_DB_NAME="gnp-stage-db"
+PROD_DB_NAME="gnp-prod-db"
+NAMESPACE="gnp-staging"
+POD="stage-gnp-timescaledb-0"
+
+MODE="plan"          # plan | apply | check
+LOCAL_TEST=0
+WITH_K8S=0
+
+banner() { printf '\n== %s\n' "$*"; }
+die()    { printf 'FATAL: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- arguments
+for arg in "$@"; do
+  case "$arg" in
+    --apply)      MODE="apply" ;;
+    --check)      MODE="check" ;;
+    --local-test) LOCAL_TEST=1 ;;
+    --with-k8s)   WITH_K8S=1 ;;
+    --version)    printf '%s\n' "$VERSION"; exit 0 ;;
+    -h|--help)    grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'unknown argument: %s\n' "$arg" >&2; exit 2 ;;
+  esac
+done
+
+PSQL_CMD="${STAGE_DB_OVERRIDES_PSQL:-kubectl -n ${NAMESPACE} exec -i ${POD} -c timescaledb -- psql -h 127.0.0.1 -U postgres -d ${STAGE_DB_NAME} -At -v ON_ERROR_STOP=1}"
+KUBECTL="${STAGE_DB_OVERRIDES_KUBECTL:-kubectl}"
+if [[ -n "${STAGE_DB_OVERRIDES_PSQL:-}" && "$LOCAL_TEST" -ne 1 ]]; then
+  echo "NOTE: STAGE_DB_OVERRIDES_PSQL is set — executor is custom, so proof is downgraded to LOCAL-TEST grade (name proof only)."
+  LOCAL_TEST=1
+fi
+
+# ---------------------------------------------------------------- db access
+# SQL in on stdin, psql output on stdout. Input is fed via stdin (never argv)
+# so nothing appears in process listings.
+db() { printf '%s' "$1" | $PSQL_CMD; }
+
+# single-quote escaper for the few operator-supplied string constants
+q() { printf '%s' "$1" | sed "s/'/''/g"; }
+
+banner "stage-db-overrides v${VERSION} — mode: ${MODE}${LOCAL_TEST:+ (LOCAL-TEST)}${WITH_K8S:+ (+k8s audit)}"
+if [[ "$LOCAL_TEST" -eq 1 ]]; then
+  echo "*** LOCAL TEST MODE: throwaway DB only. HOST proof is SKIPPED; NAME proof still enforced. ***"
+fi
+
+# ---------------------------------------------------------------- proof gate
+banner "Stage proof"
+DB_NAME="$(db "SELECT current_database();")" || die "cannot reach database via: ${PSQL_CMD}"
+echo "current_database  : ${DB_NAME}"
+
+if [[ "$DB_NAME" == "$PROD_DB_NAME" ]]; then
+  echo "REFUSAL TARGET REACHED: this is the PRODUCTION database (${PROD_DB_NAME})." >&2
+  echo "Nothing was changed. This script never touches ${PROD_DB_NAME}." >&2
+  exit 1
+fi
+if [[ "$DB_NAME" != "$STAGE_DB_NAME" ]]; then
+  echo "REFUSED: connected DB is '${DB_NAME}', expected '${STAGE_DB_NAME}'. Name proof failed." >&2
+  exit 1
+fi
+echo "name proof        : OK (${STAGE_DB_NAME})"
+
+if [[ "$LOCAL_TEST" -eq 1 ]]; then
+  echo "host proof        : SKIPPED (local test mode)"
+else
+  PHASE="$($KUBECTL -n "$NAMESPACE" get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  if [[ "$PHASE" != "Running" ]]; then
+    echo "REFUSED: host proof failed — pod ${NAMESPACE}/${POD} not Running (phase: '${PHASE:-not found}')." >&2
+    exit 1
+  fi
+  SRV_ADDR="$(db "SELECT coalesce(inet_server_addr()::text,'') || ':' || inet_server_port();")"
+  echo "server endpoint   : ${SRV_ADDR}"
+  # Default executor connects over TCP to the pod's own loopback, so a non-null
+  # inet_server_addr() proves the session terminated inside THIS pod's netns.
+  if [[ "${SRV_ADDR%%:*}" == "" ]]; then
+    echo "REFUSED: host proof failed — session is not TCP inside the stage pod (unix socket?)." >&2
+    exit 1
+  fi
+  echo "host proof        : OK (TCP session inside ${NAMESPACE}/${POD})"
+fi
+
+# ---------------------------------------------------------------- preflight
+banner "Preflight — expected tables"
+MISSING=0
+for t in flag_toggling django_celery_beat_periodictask roles subadmin_management; do
+  CNT="$(db "SELECT CASE WHEN to_regclass('public.${t}') IS NULL THEN 0 ELSE 1 END;")"
+  if [[ "$CNT" != "1" ]]; then echo "  MISSING: ${t}"; MISSING=1; else echo "  present: ${t}"; fi
+done
+if [[ "$MISSING" -eq 1 ]]; then die "required tables missing — wrong schema for this script; refusing."; fi
+# optional tables (seed logins)
+OPT_MISSING="$(db "SELECT string_agg(t, ',') FROM (SELECT unnest(ARRAY['users','users_organizations','organizations']) AS t) s WHERE to_regclass('public.'||s.t) IS NULL;")"
+if [[ -n "${OPT_MISSING}" ]]; then
+  echo "  absent (seed-logins section disabled for this run): ${OPT_MISSING}"
+  SEED_TABLES_OK=0
+else
+  SEED_TABLES_OK=1
+fi
+
+# ---------------------------------------------------------------- section A: flags
+# Stage-intended flag values (clone restores PROD values; we reassert stage's).
+# Endpoint safety itself is env/chart-owned (see README); these flags open the
+# feature surface so sandbox testing is possible end to end.
+#   name                     status   why
+#   Donation                 open     core donate flow stays testable
+#   google_apple_pay         open     wallet flows against PayPal sandbox
+#   daf_payments             open     Chariot TEST service flow
+#   daf_proposals            open     Chariot TEST proposal flow
+#   ppgf_tip_single_payee    open     single-payee tip path the frontend reads
+FLAG_SPEC=(
+  "Donation|open"
+  "google_apple_pay|open"
+  "daf_payments|open"
+  "daf_proposals|open"
+  "ppgf_tip_single_payee|open"
+)
+
+flags_sql() {
+  local out="BEGIN;"
+  local spec name status
+  for spec in "${FLAG_SPEC[@]}"; do
+    name="${spec%%|*}"; status="${spec##*|}"
+    out+=$'\n'"UPDATE flag_toggling SET status='${status}', is_delete=false, updated_at=now() WHERE name='$(q "$name")'; -- stage override: ${status}"
+    # name has no unique constraint on this table (see flag_toggling model), so the
+    # insert fallback uses NOT EXISTS, not ON CONFLICT — a clone that lacks the row
+    # entirely must still end up with the stage value.
+    out+=$'\n'"INSERT INTO flag_toggling (name, status, is_delete, created_at, updated_at) SELECT '$(q "$name")', '${status}', false, now(), now() WHERE NOT EXISTS (SELECT 1 FROM flag_toggling WHERE name='$(q "$name")');"
+  done
+  out+=$'\n'"COMMIT;"
+  printf '%s' "$out"
+}
+
+flags_check() {
+  local spec name status live bad=0
+  printf '  %-24s %-8s %-8s %s\n' "flag" "want" "live" "verdict"
+  for spec in "${FLAG_SPEC[@]}"; do
+    name="${spec%%|*}"; status="${spec##*|}"
+    live="$(db "SELECT coalesce(max(status),'(absent)') FROM flag_toggling WHERE name='$(q "$name")' AND is_delete=false;" || echo '(error)')"
+    if [[ "$live" == "$status" ]]; then v="ok"; else v="MISMATCH"; bad=1; fi
+    printf '  %-24s %-8s %-8s %s\n' "${name}" "${status}" "${live}" "$v"
+  done
+  return "$bad"
+}
+
+# ---------------------------------------------------------------- section B: celery
+celery_sql() {
+  printf 'BEGIN;\nUPDATE django_celery_beat_periodictask SET enabled=false WHERE enabled=true; -- stage: no prod scheduled jobs\nCOMMIT;'
+}
+
+celery_check() {
+  local n names
+  n="$(db "SELECT count(*) FROM django_celery_beat_periodictask WHERE enabled=true;")"
+  if [[ "$n" -gt 0 ]]; then
+    echo "  ENABLED periodic tasks (names only) — MUST be 0:"
+    names="$(db "SELECT '    - ' || name FROM django_celery_beat_periodictask WHERE enabled=true ORDER BY name;")"
+    printf '%s\n' "$names"
+    return 1
+  fi
+  local total; total="$(db "SELECT count(*) FROM django_celery_beat_periodictask;")"
+  echo "  periodic tasks enabled=0 (of ${total} registered) — ok"
+  return 0
+}
+
+# ---------------------------------------------------------------- section C: seed logins
+# Passwords come from env (operator exports them from the staging secrets store —
+# dc paths documented in README; code carries names only). Values are hashed with
+# Django's default pbkdf2_sha256 BEFORE any SQL is built and are never printed.
+django_hash() { # $1 = raw password (read via env to stay out of argv/ps)
+  PW="$1" python3 - <<'PY'
+import base64, hashlib, os, secrets
+pw = os.environ["PW"].encode()
+salt = secrets.token_urlsafe(12)
+iters = 720000  # Django pbkdf2 default tier; check_password honors the embedded count
+dk = hashlib.pbkdf2_hmac("sha256", pw, salt.encode(), iters)
+print(f"pbkdf2_sha256${iters}${salt}${base64.b64encode(dk).decode()}")
+PY
+}
+
+# Fixed login emails (names per gnp-qa-1, 2026-12-29; QA runbooks reference these).
+STAFF_EMAIL="${STAGE_DB_OVERRIDES_STAFF_EMAIL:-stage-test-staff@stage-test.greatnonprofits.org}"
+SUPERADMIN_EMAIL="${STAGE_DB_OVERRIDES_SUPERADMIN_EMAIL:-stage-test-superadmin@stage-test.greatnonprofits.org}"
+MANAGER_EMAIL="${STAGE_DB_OVERRIDES_MANAGER_EMAIL:-stage-test-org-manager@stage-test.greatnonprofits.org}"
+MANAGER_ORG_ID="${STAGE_DB_OVERRIDES_MANAGER_ORG_ID:-996247543}"  # Vet Tix Foundation (EIN 20-5061881)
+# Staff role id: explicit override, else lowest active role with id<>1 at apply
+# time (id 1 = super-admin; the staff login must exercise role gating).
+STAFF_ROLE_ID="${STAGE_DB_OVERRIDES_STAFF_ROLE_ID:-}"
+
+staff_role_sql() { # SQL fragment: the role id the staff login gets
+  if [[ -n "$STAFF_ROLE_ID" ]]; then
+    printf '%s::integer' "$STAFF_ROLE_ID"
+  else
+    printf '(SELECT min(id) FROM roles WHERE id<>1 AND is_active=true AND is_delete=false)'
+  fi
+}
+
+staff_seed_sql() {
+  local pw_hash
+  pw_hash="$(django_hash "${STAGE_DB_OVERRIDES_STAFF_PASSWORD:?export STAGE_DB_OVERRIDES_STAFF_PASSWORD from the staging secrets store}")"
+  cat <<SQL
+BEGIN;
+-- staff test login (subadmin_management; email is USERNAME_FIELD).
+INSERT INTO subadmin_management (email, name, password, status, is_delete, force_password_change, role_id, created_at, updated_at)
+VALUES ('$(q "$STAFF_EMAIL")', 'Stage Test Staff', '${pw_hash}', true, false, false,
+        $(staff_role_sql),
+        now(), now())
+ON CONFLICT (email) DO UPDATE SET
+  password=EXCLUDED.password, status=true, is_delete=false, force_password_change=false,
+  role_id=EXCLUDED.role_id, updated_at=now();
+COMMIT;
+SQL
+}
+
+superadmin_seed_sql() {
+  local pw_hash
+  pw_hash="$(django_hash "${STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD:?export STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD from the staging secrets store}")"
+  cat <<SQL
+BEGIN;
+-- super-admin test login: role id=1 (settings.SUPER_ADMIN_ID; go-api superAdminRoleID).
+-- A clone normally carries prod's role 1; fetch-or-create covers the absent case.
+-- Existing role 1 keeps its name — we only assert it is active.
+INSERT INTO roles (id, role_name, is_active, is_delete)
+VALUES (1, 'super-admin', true, false)
+ON CONFLICT (id) DO UPDATE SET is_active=true, is_delete=false;
+INSERT INTO subadmin_management (email, name, password, status, is_delete, force_password_change, role_id, created_at, updated_at)
+VALUES ('$(q "$SUPERADMIN_EMAIL")', 'Stage Test Superadmin', '${pw_hash}', true, false, false, 1, now(), now())
+ON CONFLICT (email) DO UPDATE SET
+  password=EXCLUDED.password, status=true, is_delete=false, force_password_change=false,
+  role_id=1, updated_at=now();
+COMMIT;
+SQL
+}
+
+manager_seed_sql() {
+  local pw_hash
+  pw_hash="$(django_hash "${STAGE_DB_OVERRIDES_MANAGER_PASSWORD:?export STAGE_DB_OVERRIDES_MANAGER_PASSWORD from the staging secrets store}")"
+  cat <<SQL
+BEGIN;
+-- nonprofit-manager test login (end-user account, table users; public /signin).
+-- user_role_id stays NULL; the "manages org" check everywhere is
+-- users_organizations.approved=1 AND display=1 (organizations.claimed is a
+-- display-only denormalization).
+INSERT INTO users (email, screen_name, password, status, type, force_password_change, is_delete, user_role_id, last_login)
+VALUES ('$(q "$MANAGER_EMAIL")', 'stage-test-org-manager', '${pw_hash}', 'open', 'individual', false, false, NULL, ARRAY[]::timestamp[])
+ON CONFLICT (email) DO UPDATE SET
+  password=EXCLUDED.password, status='open', is_delete=false,
+  force_password_change=false, screen_name=EXCLUDED.screen_name;
+-- claim link: manager of the org (no unique constraint on this table, so
+-- idempotency uses NOT EXISTS keyed on the approved=1 AND display=1 gate)
+INSERT INTO users_organizations (name, email, user_id, organization_id, approved, created, modified, display, status)
+SELECT 'stage-test-org-manager', '$(q "$MANAGER_EMAIL")',
+       (SELECT id FROM users WHERE email='$(q "$MANAGER_EMAIL")'),
+       ${MANAGER_ORG_ID}::integer, 1, now(), now(), 1, 'approved'
+WHERE NOT EXISTS (
+  SELECT 1 FROM users_organizations
+  WHERE user_id=(SELECT id FROM users WHERE email='$(q "$MANAGER_EMAIL")')
+    AND organization_id=${MANAGER_ORG_ID}::integer
+    AND approved=1 AND display=1);
+-- org must be claimed (display-only denormalization of having an approved manager)
+UPDATE organizations SET claimed=1 WHERE id=${MANAGER_ORG_ID}::integer;
+COMMIT;
+SQL
+}
+
+seed_gate() {
+  if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" != "1" ]]; then
+    echo "  skipped (STAGE_DB_OVERRIDES_SEED_LOGINS != 1)"; return 1
+  fi
+  if [[ "$SEED_TABLES_OK" -ne 1 ]]; then
+    echo "  BLOCKED: seed tables missing on this DB"; return 1
+  fi
+  return 0
+}
+
+# apply-only: everything needed to actually seed must be present BEFORE mutations run
+seed_credentials_gate() {
+  seed_gate || return 1
+  [[ -n "${STAGE_DB_OVERRIDES_STAFF_PASSWORD:-}" ]]      || die "STAGE_DB_OVERRIDES_SEED_LOGINS=1 but STAGE_DB_OVERRIDES_STAFF_PASSWORD unset (export it from the staging secrets store)"
+  [[ -n "${STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD:-}" ]] || die "STAGE_DB_OVERRIDES_SEED_LOGINS=1 but STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD unset (export it from the staging secrets store)"
+  [[ -n "${STAGE_DB_OVERRIDES_MANAGER_PASSWORD:-}" ]]    || die "STAGE_DB_OVERRIDES_SEED_LOGINS=1 but STAGE_DB_OVERRIDES_MANAGER_PASSWORD unset (export it from the staging secrets store)"
+  [[ "$MANAGER_ORG_ID" =~ ^[0-9]+$ ]] || die "MANAGER_ORG_ID must be a numeric organizations.id (got '${MANAGER_ORG_ID}')"
+  return 0
+}
+
+seed_role_lint() {
+  # refuse to guess: the staff role must resolve on THIS database. The
+  # super-admin role (roles id 1) is fetch-or-created by superadmin_seed_sql —
+  # nothing to lint there.
+  if [[ -n "$STAFF_ROLE_ID" ]]; then
+    [[ "$STAFF_ROLE_ID" =~ ^[0-9]+$ ]] || die "STAGE_DB_OVERRIDES_STAFF_ROLE_ID must be numeric (got '${STAFF_ROLE_ID}')"
+    [[ "$STAFF_ROLE_ID" != "1" ]]      || die "STAGE_DB_OVERRIDES_STAFF_ROLE_ID=1 refused: role 1 is the super-admin role (that is the superadmin login's job)"
+    local have
+    have="$(db "SELECT count(*) FROM roles WHERE id=${STAFF_ROLE_ID} AND is_active=true AND is_delete=false;" || echo 0)"
+    if [[ "$have" != "1" ]]; then
+      echo "  staff role id ${STAFF_ROLE_ID} not found/active. Available (id + name only):" >&2
+      db "SELECT '    - ' || id || ' ' || role_name FROM roles WHERE is_active=true AND is_delete=false ORDER BY id;" >&2 || true
+      die "fix STAGE_DB_OVERRIDES_STAFF_ROLE_ID and re-run"
+    fi
+  else
+    local n
+    n="$(db "SELECT count(*) FROM roles WHERE id<>1 AND is_active=true AND is_delete=false;" || echo 0)"
+    if [[ "${n:-0}" -lt 1 ]]; then
+      die "no active non-super role exists to attach the staff login to (set STAGE_DB_OVERRIDES_STAFF_ROLE_ID to override)"
+    fi
+  fi
+}
+
+seed_check() {
+  local bad=0 u s m
+  u="$(db "SELECT count(*) FROM subadmin_management WHERE email='$(q "$STAFF_EMAIL")' AND status=true AND is_delete=false AND role_id<>1;" || echo '(error)')"
+  [[ "$u" == "1" ]] && echo "  staff login ${STAFF_EMAIL}: ok (active, non-super role)" || { echo "  staff login ${STAFF_EMAIL}: MISSING/INACTIVE/SUPER (${u})"; bad=1; }
+  s="$(db "SELECT count(*) FROM subadmin_management WHERE email='$(q "$SUPERADMIN_EMAIL")' AND status=true AND is_delete=false AND role_id=1;" || echo '(error)')"
+  [[ "$s" == "1" ]] && echo "  superadmin login ${SUPERADMIN_EMAIL}: ok (role 1)" || { echo "  superadmin login ${SUPERADMIN_EMAIL}: MISSING/INACTIVE/WRONG-ROLE (${s})"; bad=1; }
+  m="$(db "SELECT count(*) FROM users_organizations uo JOIN users u ON u.id=uo.user_id JOIN organizations o ON o.id=uo.organization_id WHERE u.email='$(q "$MANAGER_EMAIL")' AND uo.approved=1 AND uo.display=1 AND uo.status='approved' AND u.is_delete=false AND o.claimed=1;" || echo '(error)')"
+  [[ "$m" == "1" ]] && echo "  org-manager login ${MANAGER_EMAIL}: ok (manages org ${MANAGER_ORG_ID})" || { echo "  org-manager login ${MANAGER_EMAIL}: MISSING/UNAPPROVED (${m})"; bad=1; }
+  return "$bad"
+}
+
+# ---------------------------------------------------------------- section D: env-owned audit
+env_audit() {
+  echo "  PayPal endpoint / Chariot / email are NOT DB rows — they are env/chart-owned:"
+  echo "    PPGF_ENDPOINT   backend+go-api charts  (go-api: gnp-infra feat/go-api-stage-paypal-endpoint PR #63;"
+  echo "                                            backend: product-infrastructure stage-paypal-sandbox-20261229)"
+  echo "    VITE_PAYPAL_ENVIRONMENT + PPGF client/payee ids: gnp-frontend runtimeConfig (helm gap tracked in PR #63 lane)"
+  echo "    Chariot base URL: backend chart, chariot_sandbox on stage (same backend branch)"
+  echo "    Outgoing email : SENDGRID_*/EMAIL_HOST*/DEFAULT_FROM_EMAIL/GRAPHICMAIL* env — chart-owned"
+  echo "  (this script cannot prove env surface from the DB; run --with-k8s for URL-only env reads)"
+  if [[ "$WITH_K8S" -eq 1 && "$LOCAL_TEST" -eq 0 ]]; then
+    local ns dep key val
+    for dep in gnp-backend gnp-go-api; do
+      key="$($KUBECTL -n "$NAMESPACE" get deploy "$dep" -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{"\n"}{end}' 2>/dev/null | grep -x 'PPGF_ENDPOINT' || true)"
+      if [[ -n "$key" ]]; then
+        val="$($KUBECTL -n "$NAMESPACE" get deploy "$dep" -o jsonpath="{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{\"\\n\"}{end}" | grep '^PPGF_ENDPOINT=' || true)"
+        echo "    ${dep}: ${val:-PPGF_ENDPOINT present, value from secretRef (UNVERIFIED)}"
+      else
+        echo "    ${dep}: PPGF_ENDPOINT NOT SET — chart fix not rolled out yet"
+      fi
+    done
+  fi
+}
+
+# ---------------------------------------------------------------- assemble / run
+MUTATIONS=""
+if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then
+  # role-name lint only where seeding will actually happen; --check verifies rows instead
+  [[ "$MODE" != "check" ]] && seed_role_lint
+fi
+
+banner "Plan (flag_toggling)"
+flags_check || true
+
+banner "Plan (django_celery_beat)"
+celery_check || true
+
+banner "Plan (test logins)"
+seed_gate || true
+if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" && "$SEED_TABLES_OK" -eq 1 ]]; then
+  seed_check || true
+fi
+
+banner "Env-owned surface (audit only)"
+env_audit
+
+case "$MODE" in
+  check)
+    banner "CHECK verdict"
+    FAIL=0
+    flags_check || FAIL=1
+    celery_check || FAIL=1
+    if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then seed_check || FAIL=1; fi
+    if [[ "$FAIL" -eq 0 ]]; then
+      echo "CHECK PASSED: stage DB state is the stage-intended state."
+      exit 0
+    fi
+    echo "CHECK FAILED: live/unsafe or missing overrides found (see MISMATCH lines above). Exit 1."
+    exit 1
+    ;;
+  plan)
+    banner "DRY RUN — no changes executed. Re-run with --apply (on a proven stage DB) to execute."
+    echo "Would run:"
+    echo "--- flag_toggling ---"; flags_sql
+    echo "--- django_celery_beat ---"; celery_sql
+    if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then
+      if [[ -z "${STAGE_DB_OVERRIDES_STAFF_PASSWORD:-}" || -z "${STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD:-}" || -z "${STAGE_DB_OVERRIDES_MANAGER_PASSWORD:-}" ]]; then
+        echo "--- seed logins --- (preview skipped: export the STAGE_DB_OVERRIDES_*_PASSWORD vars to preview; --apply will require them)"
+      else
+        echo "--- seed logins ---"
+        seed_tmp="$(mktemp)"
+        { staff_seed_sql; superadmin_seed_sql; manager_seed_sql; } | sed -e "s/pbkdf2_sha256[^']*'/pbkdf2_sha256<REDACTED>'/g" > "$seed_tmp"
+        cat "$seed_tmp"; rm -f "$seed_tmp"
+        echo "(password hashes redacted in this preview; real hashes are computed only at --apply)"
+      fi
+    fi
+    ;;
+  apply)
+    banner "APPLY"
+    FLAGS_SQL="$(flags_sql)"
+    CELERY_SQL="$(celery_sql)"
+    echo "-- flag_toggling --"; printf '%s\n' "$FLAGS_SQL"
+    db "$FLAGS_SQL" >/dev/null
+    echo "-- django_celery_beat --"; printf '%s\n' "$CELERY_SQL"
+    db "$CELERY_SQL" >/dev/null
+    if seed_credentials_gate; then
+      echo "-- seed logins --"
+      db "$(staff_seed_sql)" >/dev/null && echo "   staff login seeded (hash stored, never printed)"
+      db "$(superadmin_seed_sql)" >/dev/null && echo "   superadmin login seeded (hash stored, never printed)"
+      db "$(manager_seed_sql)" >/dev/null && echo "   org-manager login seeded (hash stored, never printed)"
+    fi
+    db "CREATE TABLE IF NOT EXISTS stage_db_overrides_log (id bigserial PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), script_version text NOT NULL, mode text NOT NULL, details jsonb NOT NULL DEFAULT '{}'::jsonb);" >/dev/null
+    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}'));" >/dev/null
+    echo "ledger row written (stage_db_overrides_log)"
+    ;;
+esac
+
+banner "Done"

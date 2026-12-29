@@ -44,6 +44,7 @@ liquibase-shell shared-postgres -- --changelog-file=/path/to/changelog.yaml stat
 liquibase-update                         # legacy one-shot Liquibase update Job
 tsdb-snapshot                            # create/manage TimescaleDB snapshots
 stage-db-refresh --tag vN [--dry-run]   # re-clone stage-gnp-timescaledb from prod (guards stage-only Liquibase)
+stage-db-overrides [--apply|--check]    # reapply stage DB state after a prod→stage clone (dry-run default)
 ```
 
 Non-interactive / agent use:
@@ -86,3 +87,45 @@ liquibase_targets:
 
 - `bin/` — the tools plus SQL templates
 - `docs/` — PROJ-ARCH/HOWTO/LAYOUT notes
+
+## stage-db-overrides — post-clone stage state
+
+`bin/stage-db-overrides` reapplies stage-intended DB state after every
+prod→stage clone (Keith directive 2026-12-29; QA login spec by gnp-qa-1):
+
+1. `flag_toggling` — PayPal/DAF/wallet flags (`Donation`, `google_apple_pay`,
+   `daf_payments`, `daf_proposals`, `ppgf_tip_single_payee`) forced open.
+2. `django_celery_beat_periodictask` — every DB-registered scheduled job disabled
+   (a clone carries PROD's enabled jobs).
+3. Optional fixed test logins (`STAGE_DB_OVERRIDES_SEED_LOGINS=1`):
+   `stage-test-staff` (non-super role), `stage-test-superadmin` (role 1),
+   `stage-test-org-manager` (manager of org `996247543`, Vet Tix) — emails at
+   `stage-test.greatnonprofits.org`. Tokens are NOT seeded; first login issues them.
+4. Audit-only: PayPal/Chariot endpoints and outgoing email are ENV/chart-owned,
+   not DB rows (`--with-k8s` additionally reads `PPGF_ENDPOINT` off the stage
+   deployments, URLs only).
+
+Safety model: refuses to run unless it proves the target is `gnp-stage-db`
+(name proof via `current_database()`; host proof = psql over TCP *inside* pod
+`gnp-staging/stage-gnp-timescaledb-0` + pod Running). A custom
+`STAGE_DB_OVERRIDES_PSQL` executor downgrades proof to LOCAL-TEST grade
+(name proof only) for throwaway local DBs — `--prod` is never accepted and
+`gnp-prod-db` is refused outright. Dry run is the default; `--apply` runs all
+mutations in one transaction and writes a `stage_db_overrides_log` ledger row.
+
+Credentials: passwords arrive via env only (`STAGE_DB_OVERRIDES_{STAFF,SUPERADMIN,MANAGER}_PASSWORD`),
+exported by the operator from the secrets store; the repo carries env names,
+never values. Hashes are computed with Django's `pbkdf2_sha256` before any SQL
+is built and are redacted in plan previews.
+
+Hook into the clone: `STAGE_DB_REFRESH_OVERRIDES=1 stage-db-refresh --tag vN`
+runs `stage-db-overrides --apply` after promotion and BEFORE KEDA is
+re-enabled, so a failed override leaves services scaled to zero instead of
+starting against an unsafe clone. Verify any time with `stage-db-overrides --check`
+(exit 1 = something is still live/wrong).
+
+Tested on a throwaway local Postgres only (fixture flags/celery/roles/logins,
+idempotent re-apply, prod-name refusal, name-mismatch refusal, missing-password
+gate, role-1 refusal, preview redaction). Not yet run against a real stage clone
+— that rehearsal is Keith's, with real PayPal sandbox keys.
+

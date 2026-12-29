@@ -283,6 +283,25 @@ else
   die "Prod still has the stage_clone replication slot (or it could not be checked: '$SLOT_LEFT'). Drop it on prod: SELECT pg_drop_replication_slot('stage_clone');"
 fi
 
+# ── Post-clone stage overrides (opt-in) ─────────────────────────────────────
+# A fresh clone carries PROD row state. stage-db-overrides reapplies the
+# stage-intended DB state (PayPal/DAF/wallet feature flags open, all DB-backed
+# scheduled jobs disabled) and, with STAGE_DB_OVERRIDES_SEED_LOGINS=1 plus the
+# STAGE_DB_OVERRIDES_*_PASSWORD vars exported from the secrets store, seeds
+# the fixed stage test logins (gnp-qa-1 spec 2026-12-29). It PROVES it is on
+# gnp-stage-db before writing anything. Opt in with STAGE_DB_REFRESH_OVERRIDES=1.
+# Runs BEFORE the KEDA re-enable below, so a failure dies while
+# keda.enabled=false — stage services stay scaled to zero and nothing can
+# start against an unsafe clone.
+if [[ "${STAGE_DB_REFRESH_OVERRIDES:-0}" == "1" ]]; then
+  step "Post-clone stage overrides (stage-db-overrides --apply)"
+  "$SCRIPT_DIR/stage-db-overrides" --apply || \
+    die "stage-db-overrides failed — KEDA left DISABLED (services stay scaled to zero). Inspect with: stage-db-overrides --check. When fixed, re-enable KEDA manually: helm upgrade --install $RELEASE $CHART_DIR --namespace $NAMESPACE --set clone.volumeTag=$NEW_TAG --set keda.enabled=true --wait"
+  ok "Post-clone overrides applied (flags open, scheduled jobs off)"
+else
+  info "Post-clone overrides SKIPPED (export STAGE_DB_REFRESH_OVERRIDES=1 to run stage-db-overrides)"
+fi
+
 # ── Re-enable KEDA ───────────────────────────────────────────────────────────
 step "helm upgrade — keda.enabled=true"
 helm upgrade --install "$RELEASE" "$CHART_DIR" \
