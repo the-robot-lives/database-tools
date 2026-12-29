@@ -98,9 +98,11 @@ prod→stage clone (Keith directive 2026-12-29; QA login spec by gnp-qa-1):
 2. `django_celery_beat_periodictask` — every DB-registered scheduled job disabled
    (a clone carries PROD's enabled jobs).
 3. Optional fixed test logins (`STAGE_DB_OVERRIDES_SEED_LOGINS=1`):
-   `stage-test-staff` (non-super role), `stage-test-superadmin` (role 1),
-   `stage-test-org-manager` (manager of org `996247543`, Vet Tix) — emails at
-   `stage-test.greatnonprofits.org`. Tokens are NOT seeded; first login issues them.
+   `stage-test-staff` (non-super role) and `stage-test-org-manager` (manager
+   of org `996247543`, Vet Tix) — emails at `stage-test.greatnonprofits.org`.
+   The super-admin login is OPT-IN (`STAGE_DB_OVERRIDES_SEED_SUPERADMIN=1`,
+   off by default — Keith approved staff + manager only) and refuses to run
+   without its own password. Tokens are NOT seeded; first login issues them.
 4. Audit-only: PayPal/Chariot endpoints and outgoing email are ENV/chart-owned,
    not DB rows (`--with-k8s` additionally reads `PPGF_ENDPOINT` off the stage
    deployments, URLs only).
@@ -122,10 +124,15 @@ Hook into the clone: `STAGE_DB_REFRESH_OVERRIDES=1 stage-db-refresh --tag vN`
 runs `stage-db-overrides --apply` after promotion and BEFORE KEDA is
 re-enabled, so a failed override leaves services scaled to zero instead of
 starting against an unsafe clone. Verify any time with `stage-db-overrides --check`
-(exit 1 = something is still live/wrong).
+(exit 1 = something is still live/wrong). `--check` ALWAYS proves the
+org-manager claim state (gnp-qa-1 2026-12-30: `users_organizations` must hold
+EXACTLY one `approved=1,display=1` row for manager × org `996247543` — the
+table has no unique constraint and duplicates double-count in `is_claimed`).
 
 Tested on a throwaway local Postgres only (fixture flags/celery/roles/logins,
 idempotent re-apply, prod-name refusal, name-mismatch refusal, missing-password
-gate, role-1 refusal, preview redaction). Not yet run against a real stage clone
-— that rehearsal is Keith's, with real PayPal sandbox keys.
+gate, role-1 refusal, preview redaction, superadmin opt-in refusal mutating
+nothing, duplicate-claim-row check failure, ledger `seed_superadmin` bit). Not
+yet run against a real stage clone — that rehearsal is Keith's, with real
+PayPal sandbox keys.
 

@@ -39,6 +39,9 @@
 #                                   Implies --local-test grade proof.
 #   STAGE_DB_OVERRIDES_KUBECTL      kubectl binary for pod/host checks (default kubectl)
 #   STAGE_DB_OVERRIDES_SEED_LOGINS  =1 to seed test logins (needs passwords below)
+#   STAGE_DB_OVERRIDES_SEED_SUPERADMIN =1 to ALSO seed the super-admin login
+#                                   (off by default — Keith approved staff + manager
+#                                   only; flip on when he signs off on superadmin)
 #   STAGE_DB_OVERRIDES_STAFF_PASSWORD      raw password (env only, never printed)
 #   STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD raw password (env only, never printed)
 #   STAGE_DB_OVERRIDES_MANAGER_PASSWORD    raw password (env only, never printed)
@@ -49,6 +52,8 @@
 # Fixed logins seeded (names per gnp-qa-1, 2026-12-29):
 #   stage-test-staff      subadmin_management, NON-super role  → staff console + #94 reports
 #   stage-test-superadmin subadmin_management, role_id=1       → console + /testing/dafpay
+#                         (OPT-IN: STAGE_DB_OVERRIDES_SEED_SUPERADMIN=1 — Keith
+#                         approved staff + manager; superadmin awaits his sign-off)
 #   stage-test-org-manager users + users_organizations(approved=1,display=1) → public /signin,
 #                          org manage dashboard + viewer flags (#95)
 # Token rows (authentication_myowntoken, subadmin_management.token) are NOT seeded:
@@ -58,7 +63,7 @@
 #
 set -euo pipefail
 
-VERSION="2026.12.29.3"
+VERSION="2026.12.30.1"
 STAGE_DB_NAME="gnp-stage-db"
 PROD_DB_NAME="gnp-prod-db"
 NAMESPACE="gnp-staging"
@@ -99,7 +104,7 @@ db() { printf '%s' "$1" | $PSQL_CMD; }
 # single-quote escaper for the few operator-supplied string constants
 q() { printf '%s' "$1" | sed "s/'/''/g"; }
 
-banner "stage-db-overrides v${VERSION} — mode: ${MODE}${LOCAL_TEST:+ (LOCAL-TEST)}${WITH_K8S:+ (+k8s audit)}"
+banner "stage-db-overrides v${VERSION} — mode: ${MODE}$( [[ "$LOCAL_TEST" -eq 1 ]] && printf ' (LOCAL-TEST)' )$( [[ "$WITH_K8S" -eq 1 ]] && printf ' (+k8s audit)' )"
 if [[ "$LOCAL_TEST" -eq 1 ]]; then
   echo "*** LOCAL TEST MODE: throwaway DB only. HOST proof is SKIPPED; NAME proof still enforced. ***"
 fi
@@ -334,8 +339,10 @@ seed_gate() {
 seed_credentials_gate() {
   seed_gate || return 1
   [[ -n "${STAGE_DB_OVERRIDES_STAFF_PASSWORD:-}" ]]      || die "STAGE_DB_OVERRIDES_SEED_LOGINS=1 but STAGE_DB_OVERRIDES_STAFF_PASSWORD unset (export it from the staging secrets store)"
-  [[ -n "${STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD:-}" ]] || die "STAGE_DB_OVERRIDES_SEED_LOGINS=1 but STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD unset (export it from the staging secrets store)"
   [[ -n "${STAGE_DB_OVERRIDES_MANAGER_PASSWORD:-}" ]]    || die "STAGE_DB_OVERRIDES_SEED_LOGINS=1 but STAGE_DB_OVERRIDES_MANAGER_PASSWORD unset (export it from the staging secrets store)"
+  if [[ "${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}" == "1" ]]; then
+    [[ -n "${STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD:-}" ]] || die "STAGE_DB_OVERRIDES_SEED_SUPERADMIN=1 but STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD unset (export it from the staging secrets store)"
+  fi
   [[ "$MANAGER_ORG_ID" =~ ^[0-9]+$ ]] || die "MANAGER_ORG_ID must be a numeric organizations.id (got '${MANAGER_ORG_ID}')"
   return 0
 }
@@ -363,14 +370,30 @@ seed_role_lint() {
   fi
 }
 
-seed_check() {
-  local bad=0 u s m
-  u="$(db "SELECT count(*) FROM subadmin_management WHERE email='$(q "$STAFF_EMAIL")' AND status=true AND is_delete=false AND role_id<>1;" || echo '(error)')"
-  [[ "$u" == "1" ]] && echo "  staff login ${STAFF_EMAIL}: ok (active, non-super role)" || { echo "  staff login ${STAFF_EMAIL}: MISSING/INACTIVE/SUPER (${u})"; bad=1; }
-  s="$(db "SELECT count(*) FROM subadmin_management WHERE email='$(q "$SUPERADMIN_EMAIL")' AND status=true AND is_delete=false AND role_id=1;" || echo '(error)')"
-  [[ "$s" == "1" ]] && echo "  superadmin login ${SUPERADMIN_EMAIL}: ok (role 1)" || { echo "  superadmin login ${SUPERADMIN_EMAIL}: MISSING/INACTIVE/WRONG-ROLE (${s})"; bad=1; }
+# gnp-qa-1 2026-12-30: #95's is_claimed query keys on users_organizations rows
+# approved=1 AND display=1 — it must find EXACTLY one for (manager, org). The
+# table has no unique constraint, so count duplicates explicitly. Read-only;
+# --check runs this UNCONDITIONALLY (not only when seeding is enabled).
+manager_claim_check() {
+  local bad=0 m m_dup
+  m_dup="$(db "SELECT count(*) FROM users_organizations uo JOIN users u ON u.id=uo.user_id WHERE u.email='$(q "$MANAGER_EMAIL")' AND uo.organization_id=${MANAGER_ORG_ID} AND uo.approved=1 AND uo.display=1;" || echo '(error)')"
+  [[ "$m_dup" == "1" ]] && echo "  org-manager claim rows (approved=1,display=1, org ${MANAGER_ORG_ID}): exactly 1 — ok" || { echo "  org-manager claim rows (approved=1,display=1, org ${MANAGER_ORG_ID}): ${m_dup} — MUST be exactly 1 (duplicate rows double-count in is_claimed; delete the extras by id)"; bad=1; }
   m="$(db "SELECT count(*) FROM users_organizations uo JOIN users u ON u.id=uo.user_id JOIN organizations o ON o.id=uo.organization_id WHERE u.email='$(q "$MANAGER_EMAIL")' AND uo.approved=1 AND uo.display=1 AND uo.status='approved' AND u.is_delete=false AND o.claimed=1;" || echo '(error)')"
   [[ "$m" == "1" ]] && echo "  org-manager login ${MANAGER_EMAIL}: ok (manages org ${MANAGER_ORG_ID})" || { echo "  org-manager login ${MANAGER_EMAIL}: MISSING/UNAPPROVED (${m})"; bad=1; }
+  return "$bad"
+}
+
+seed_check() {
+  local bad=0 u s
+  u="$(db "SELECT count(*) FROM subadmin_management WHERE email='$(q "$STAFF_EMAIL")' AND status=true AND is_delete=false AND role_id<>1;" || echo '(error)')"
+  [[ "$u" == "1" ]] && echo "  staff login ${STAFF_EMAIL}: ok (active, non-super role)" || { echo "  staff login ${STAFF_EMAIL}: MISSING/INACTIVE/SUPER (${u})"; bad=1; }
+  if [[ "${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}" == "1" ]]; then
+    s="$(db "SELECT count(*) FROM subadmin_management WHERE email='$(q "$SUPERADMIN_EMAIL")' AND status=true AND is_delete=false AND role_id=1;" || echo '(error)')"
+    [[ "$s" == "1" ]] && echo "  superadmin login ${SUPERADMIN_EMAIL}: ok (role 1)" || { echo "  superadmin login ${SUPERADMIN_EMAIL}: MISSING/INACTIVE/WRONG-ROLE (${s})"; bad=1; }
+  else
+    echo "  superadmin login: skipped (STAGE_DB_OVERRIDES_SEED_SUPERADMIN != 1)"
+  fi
+  manager_claim_check || bad=1
   return "$bad"
 }
 
@@ -425,7 +448,11 @@ case "$MODE" in
     FAIL=0
     flags_check || FAIL=1
     celery_check || FAIL=1
-    if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then seed_check || FAIL=1; fi
+    if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then
+      seed_check || FAIL=1            # includes manager_claim_check
+    else
+      manager_claim_check || FAIL=1   # gnp-qa-1: the claim-row proof always runs in --check
+    fi
     if [[ "$FAIL" -eq 0 ]]; then
       echo "CHECK PASSED: stage DB state is the stage-intended state."
       exit 0
@@ -439,12 +466,16 @@ case "$MODE" in
     echo "--- flag_toggling ---"; flags_sql
     echo "--- django_celery_beat ---"; celery_sql
     if [[ "${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}" == "1" ]] && seed_gate; then
-      if [[ -z "${STAGE_DB_OVERRIDES_STAFF_PASSWORD:-}" || -z "${STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD:-}" || -z "${STAGE_DB_OVERRIDES_MANAGER_PASSWORD:-}" ]]; then
-        echo "--- seed logins --- (preview skipped: export the STAGE_DB_OVERRIDES_*_PASSWORD vars to preview; --apply will require them)"
+      _need_pw=(STAGE_DB_OVERRIDES_STAFF_PASSWORD STAGE_DB_OVERRIDES_MANAGER_PASSWORD)
+      [[ "${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}" == "1" ]] && _need_pw+=(STAGE_DB_OVERRIDES_SUPERADMIN_PASSWORD)
+      _pw_missing=0
+      for _pw in "${_need_pw[@]}"; do [[ -n "${!_pw:-}" ]] || _pw_missing=1; done
+      if [[ "$_pw_missing" -eq 1 ]]; then
+        echo "--- seed logins --- (preview skipped: export the required STAGE_DB_OVERRIDES_*_PASSWORD vars to preview; --apply will require them)"
       else
         echo "--- seed logins ---"
         seed_tmp="$(mktemp)"
-        { staff_seed_sql; superadmin_seed_sql; manager_seed_sql; } | sed -e "s/pbkdf2_sha256[^']*'/pbkdf2_sha256<REDACTED>'/g" > "$seed_tmp"
+        { staff_seed_sql; [[ "${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}" == "1" ]] && superadmin_seed_sql; manager_seed_sql; } | sed -e "s/pbkdf2_sha256[^']*'/pbkdf2_sha256<REDACTED>'/g" > "$seed_tmp"
         cat "$seed_tmp"; rm -f "$seed_tmp"
         echo "(password hashes redacted in this preview; real hashes are computed only at --apply)"
       fi
@@ -452,6 +483,7 @@ case "$MODE" in
     ;;
   apply)
     banner "APPLY"
+    seed_credentials_gate || true   # refuse BEFORE any mutation (apply-only checks; no-op unless SEED_LOGINS=1)
     FLAGS_SQL="$(flags_sql)"
     CELERY_SQL="$(celery_sql)"
     echo "-- flag_toggling --"; printf '%s\n' "$FLAGS_SQL"
@@ -461,11 +493,15 @@ case "$MODE" in
     if seed_credentials_gate; then
       echo "-- seed logins --"
       db "$(staff_seed_sql)" >/dev/null && echo "   staff login seeded (hash stored, never printed)"
-      db "$(superadmin_seed_sql)" >/dev/null && echo "   superadmin login seeded (hash stored, never printed)"
+      if [[ "${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}" == "1" ]]; then
+        db "$(superadmin_seed_sql)" >/dev/null && echo "   superadmin login seeded (hash stored, never printed)"
+      else
+        echo "   superadmin login SKIPPED (STAGE_DB_OVERRIDES_SEED_SUPERADMIN != 1 — Keith approved staff + manager only)"
+      fi
       db "$(manager_seed_sql)" >/dev/null && echo "   org-manager login seeded (hash stored, never printed)"
     fi
     db "CREATE TABLE IF NOT EXISTS stage_db_overrides_log (id bigserial PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), script_version text NOT NULL, mode text NOT NULL, details jsonb NOT NULL DEFAULT '{}'::jsonb);" >/dev/null
-    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}'));" >/dev/null
+    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}', 'seed_superadmin', '${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}'));" >/dev/null
     echo "ledger row written (stage_db_overrides_log)"
     ;;
 esac
