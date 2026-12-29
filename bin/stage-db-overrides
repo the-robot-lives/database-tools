@@ -76,7 +76,7 @@
 #
 set -euo pipefail
 
-VERSION="2026.12.30.2"
+VERSION="2026.12.30.3"
 STAGE_DB_NAME="gnp-stage-db"
 PROD_DB_NAME="gnp-prod-db"
 NAMESPACE="gnp-staging"
