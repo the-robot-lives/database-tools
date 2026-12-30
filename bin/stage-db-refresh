@@ -35,8 +35,11 @@
 # default gnp), and diffs stage vs prod databasechangelog (filename|id). Any
 # stage-only changeset blocks the run unless --allow-stage-only-loss is given —
 # promote them to prod first, or plan to re-apply them to stage afterwards.
-# On failure after the StatefulSet is deleted, prints the `helm rollback`
-# command for the pre-run revision (restores the old PVC + KEDA state).
+# On failure after the StatefulSet is deleted, the exit handler prints
+# recovery steps — delete the recreated StatefulSet, then `helm upgrade`
+# pinned to the OLD clone.volumeTag with keda.enabled=true (not a plain
+# `helm rollback`) — and re-checks the prod primary for a leftover
+# stage_clone replication slot (failure paths must check it too).
 #
 # Scope: TimescaleDB only. MySQL stage refresh is a separate, already-manual
 # mysqldump procedure (docs/stage-bifurcation.md Phase 3) — not this script.
@@ -131,9 +134,23 @@ on_exit() {
   if [[ "$MUTATED" == "true" && "$COMPLETED" != "true" ]]; then
     echo ""
     warn "stage-db-refresh did not finish (exit $rc). Stage may be down and KEDA may be disabled."
-    if [[ -n "$PRE_RUN_REVISION" ]]; then
-      warn "If the clone has NOT been promoted, restore the previous volume and KEDA state with:"
-      echo "      helm -n $NAMESPACE rollback $RELEASE $PRE_RUN_REVISION --wait --timeout 10m"
+    warn "If the clone has NOT been promoted, restore the previous volume and KEDA state with (delete + old-tag upgrade — NOT a plain 'helm rollback', which fights the recreated StatefulSet):"
+    echo "      kubectl -n $NAMESPACE delete statefulset $STS --cascade=foreground --wait=true"
+    if [[ -n "${CURRENT_TAG:-}" ]]; then
+      echo "      helm -n $NAMESPACE upgrade --install $RELEASE $CHART_DIR --set clone.volumeTag=$CURRENT_TAG --set keda.enabled=true --wait"
+    else
+      echo "      helm -n $NAMESPACE upgrade --install $RELEASE $CHART_DIR --set keda.enabled=true --wait   # first-time clone: no old volume tag"
+    fi
+    # Mirror of the happy-path prod slot check below (same read-only query):
+    # failure paths must warn about a leftover slot too — it keeps pinning WAL
+    # on the PROD primary (Selvage review 4.5.5, gnp-pm-1 heads-up).
+    local _slot
+    _slot="$(kubectl -n "$PROD_NAMESPACE" exec "$PROD_DB_TARGET" -c timescaledb -- \
+      psql -U postgres -d "$PROD_DB_NAME" -Atc "select count(*) from pg_replication_slots where slot_name = 'stage_clone'" 2>/dev/null || true)"
+    if [[ "${_slot:-}" == "0" ]]; then
+      echo "Prod slot check: no stage_clone slot remains on the prod primary."
+    else
+      warn "Prod stage_clone slot check did NOT come back clean (count='${_slot:-unreadable}'). A leftover slot pins WAL on PROD — drop it: kubectl -n $PROD_NAMESPACE exec $PROD_DB_TARGET -c timescaledb -- psql -U postgres -d $PROD_DB_NAME -c \"SELECT pg_drop_replication_slot('stage_clone');\""
     fi
     warn "Old PVC ${OLD_PVC:-<none>} is retained; new PVC ${NEW_PVC:-<none>} may hold a partial clone."
     warn "Check: kubectl -n $NAMESPACE get sts,pods,pvc,scaledobject | grep timescale"
@@ -150,7 +167,8 @@ if [[ -z "$CURRENT_CLAIM_NAME" ]]; then
   warn "No existing StatefulSet found — this looks like a first-time clone, not a refresh."
   CURRENT_TAG=""
 else
-  # Claim name is stage-gnp-timescaledb-data-<tag>
+  # volumeClaimTemplate name is stage-gnp-timescaledb-data-<tag>; the real PVC
+  # name is that PLUS the pod name: stage-gnp-timescaledb-data-<tag>-stage-gnp-timescaledb-0
   CURRENT_TAG="${CURRENT_CLAIM_NAME#stage-gnp-timescaledb-data-}"
   ok "Current volumeTag: ${CURRENT_TAG} (PVC: ${CURRENT_CLAIM_NAME})"
 fi
@@ -167,8 +185,8 @@ fi
 [[ "$NEW_TAG" =~ ^v[0-9]+$ ]] || die "Invalid --tag '$NEW_TAG': expected v<digits> (e.g. v5)."
 [[ "$NEW_TAG" == "$CURRENT_TAG" ]] && die "New tag ($NEW_TAG) matches current tag — refusing to no-op-clone onto the same PVC."
 
-OLD_PVC="stage-gnp-timescaledb-data-${CURRENT_TAG}"
-NEW_PVC="stage-gnp-timescaledb-data-${NEW_TAG}"
+OLD_PVC="stage-gnp-timescaledb-data-${CURRENT_TAG}-stage-gnp-timescaledb-0"
+NEW_PVC="stage-gnp-timescaledb-data-${NEW_TAG}-stage-gnp-timescaledb-0"
 
 # ── Pre-flight: stage-only Liquibase changesets (read-only) ────────────────
 # The clone replaces stage's databasechangelog with prod's, so anything stage
@@ -217,7 +235,7 @@ echo "  Old PVC:        ${OLD_PVC:-<none>}  (RETAINED — not deleted by this sc
 echo "  New PVC:        $NEW_PVC  (fresh pg_basebackup from gnp-timescaledb.gnp)"
 echo "  KEDA:            disabled during clone, re-enabled after promotion"
 echo "  Poll timeout:   ${POLL_TIMEOUT_SECONDS}s (override with STAGE_DB_REFRESH_TIMEOUT)"
-echo "  Rollback rev:   ${PRE_RUN_REVISION:-<none>}  (helm rollback target if the run fails)"
+echo "  Failure recovery: delete STS + helm upgrade on old tag ${CURRENT_TAG:-<none>} (printed by the exit handler if the run fails; not helm rollback)"
 echo "  ─────────────────────────────────────────────────────────"
 echo ""
 warn "This takes stage's TimescaleDB (and everything pointed at stage-gnp-pgbouncer) offline for the duration of the clone."
@@ -231,6 +249,31 @@ if [[ "$ASSUME_YES" != "true" ]]; then
   read -r -p "Type 'yes' to proceed: " CONFIRM
   [[ "$CONFIRM" == "yes" ]] || die "Aborted."
 fi
+
+# ── Stop every stage service first ──────────────────────────────────────────
+# keda.enabled on this chart scales only the DATABASE. The services have their
+# own scalers (go-api has none and always runs) and reconnect on their own as
+# soon as the clone is renamed, so they are stopped here and stay stopped.
+KEEP_RE='^(stage-)?gnp-(pgbouncer|valkey|mysqldb|timescaledb)'
+step "Stopping stage services, scalers and cron jobs"
+MUTATED=true
+for so in $(kubectl -n "$NAMESPACE" get scaledobject -o name); do
+  [[ "${so##*/}" =~ $KEEP_RE ]] || kubectl -n "$NAMESPACE" annotate "$so" autoscaling.keda.sh/paused-replicas=0 --overwrite
+done
+for cj in $(kubectl -n "$NAMESPACE" get cronjob -o name); do
+  kubectl -n "$NAMESPACE" patch "$cj" -p '{"spec":{"suspend":true}}'
+done
+for d in $(kubectl -n "$NAMESPACE" get deploy -o name); do
+  [[ "${d##*/}" =~ $KEEP_RE ]] || kubectl -n "$NAMESPACE" scale "$d" --replicas=0
+done
+services_running() {
+  kubectl -n "$NAMESPACE" get pods --field-selector=status.phase!=Succeeded,status.phase!=Failed \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vE "$KEEP_RE" | grep . || true
+}
+for _ in $(seq 1 30); do [[ -z "$(services_running)" ]] && break; sleep 5; done
+STILL="$(services_running)"
+[[ -z "$STILL" ]] || die "Still running in $NAMESPACE, refusing to clone: $STILL"
+ok "No stage service is running"
 
 # ── Delete the StatefulSet (PVC retained per persistentVolumeClaimRetentionPolicy) ──
 # MUTATED is set immediately before each first cluster change, so the exit
@@ -283,6 +326,16 @@ else
   die "Prod still has the stage_clone replication slot (or it could not be checked: '$SLOT_LEFT'). Drop it on prod: SELECT pg_drop_replication_slot('stage_clone');"
 fi
 
+# ── Post-clone stage overrides (always) ─────────────────────────────────────
+# Services were stopped above and are not restarted by this script, so a
+# failure here leaves an unsafe clone with nothing connected to it.
+step "Post-clone stage overrides"
+"$SCRIPT_DIR/stage-db-overrides" --apply && "$SCRIPT_DIR/stage-db-overrides" --check \
+  || die "stage-db-overrides failed — every stage service is still stopped. Do NOT start any. Fix, then re-run stage-db-overrides --apply and --check."
+STILL="$(services_running)"
+[[ -z "$STILL" ]] || die "A stage service started during the refresh: $STILL — stop it and re-run stage-db-overrides --apply."
+ok "Post-clone overrides applied and checked"
+
 # ── Re-enable KEDA ───────────────────────────────────────────────────────────
 step "helm upgrade — keda.enabled=true"
 helm upgrade --install "$RELEASE" "$CHART_DIR" \
@@ -312,6 +365,7 @@ echo -e "${GRN}Stage TimescaleDB refreshed${NC}"
 echo -e "  New volumeTag: ${NEW_TAG}"
 echo -e "  Old PVC (retained, not deleted): ${OLD_PVC:-<none>}"
 echo ""
+warn "Stage services are STILL STOPPED. Apply stage-only Liquibase changesets, re-run stage-db-overrides --apply and --check, then start them by hand (scale up, remove autoscaling.keda.sh/paused-replicas). Cron jobs stay suspended."
 echo -e "  Verify: kubectl -n $NAMESPACE exec $POD -- psql -U postgres -c '\\l' | grep gnp-stage-db"
 if [[ -n "$CURRENT_TAG" ]]; then
   echo -e "  Once verified, reclaim old storage manually:"
