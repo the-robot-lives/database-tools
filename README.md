@@ -94,7 +94,14 @@ liquibase_targets:
 prod→stage clone (Keith directive 2026-12-29; QA login spec by gnp-qa-1):
 
 1. `flag_toggling` — PayPal/DAF/wallet flags (`Donation`, `google_apple_pay`,
-   `daf_payments`, `daf_proposals`, `ppgf_tip_single_payee`) forced open.
+   `daf_payments`, `daf_proposals`, `ppgf_tip_single_payee`) forced CLOSED by
+   default (Selvage 2026-12-30: stage is still on LIVE PayPal — a clone that
+   reopens the donation surface must not be able to take real payments).
+   Opening them requires `STAGE_DB_OVERRIDES_PAYMENTS=open`, which refuses to
+   run unless the LIVE cluster proves
+   `PPGF_ENDPOINT=https://api-m.sandbox.paypal.com` as a plain env value on
+   gnp-backend, gnp-celery-worker, gnp-celery-beat AND gnp-go-api (a
+   secretRef value is not proof; anything unreadable is refused).
 2. `django_celery_beat_periodictask` — every DB-registered scheduled job disabled
    (a clone carries PROD's enabled jobs).
 3. Optional fixed test logins (`STAGE_DB_OVERRIDES_SEED_LOGINS=1`):
@@ -104,10 +111,11 @@ prod→stage clone (Keith directive 2026-12-29; QA login spec by gnp-qa-1):
    off by default — Keith approved staff + manager only) and refuses to run
    without its own password. Tokens are NOT seeded; first login issues them.
 4. Mail safety (Selvage 2026-12-30; go-api `internal/mail` reads these rows):
-   `app_setting` `email.recipient_domains` forced to the fixed stage allowlist
-   — only `greatnonprofits.org` and `noizu.com` (the only domains we can
-   vouch for; the live stage list also carried four others — knob
-   `STAGE_DB_OVERRIDES_MAIL_DOMAINS` passes extras explicitly),
+   `app_setting` `email.recipient_domains` forced to the knob value — default
+   `[]` (EMPTY: after a clone NOTHING can receive stage mail until Keith
+   narrows the list; earlier drafts defaulted to `greatnonprofits.org` +
+   `noizu.com`, superseded by Selvage's stricter default; pass extras
+   explicitly via `STAGE_DB_OVERRIDES_MAIL_DOMAINS`),
    `email.cc_rules` emptied, and every cloned `email_outbox` row in
    `queued`/`sending` marked `cancelled` — so stage never replays production
    mail, not even to our inboxes. Production's recipient list must never carry
@@ -126,8 +134,8 @@ over TCP). Default kubectl context `gnp` (knob
 LOCAL-TEST grade (name proof only) for throwaway local DBs — `--prod` is
 never accepted and `gnp-prod-db` is refused outright. Dry run is the default;
 `--apply` runs all mutations in one transaction and writes a
-`stage_db_overrides_log` ledger row (flags, seed bits, `mail_domains`,
-`outbox_cancelled`).
+`stage_db_overrides_log` ledger row (flags, seed bits, `payments`,
+`mail_domains`, `outbox_cancelled`).
 
 Credentials: passwords arrive via env only (`STAGE_DB_OVERRIDES_{STAFF,SUPERADMIN,MANAGER}_PASSWORD`),
 exported by the operator from the secrets store; the repo carries env names,
@@ -154,7 +162,10 @@ non-empty `cc_rules`, 2 replayable outbox rows + 1 `sent` row: plan shows the
 3 mail mismatches; apply replaces the allowlist order-insensitively, empties
 `cc_rules`, cancels exactly the 2 replayable rows and leaves `sent` alone;
 `--check` green after apply; invalid `STAGE_DB_OVERRIDES_MAIL_DOMAINS` JSON
-refused; missing-password gate refuses BEFORE any mutation; idempotent
+refused; `STAGE_DB_OVERRIDES_PAYMENTS=open` refused under `--local-test`;
+bogus `STAGE_DB_OVERRIDES_PAYMENTS` values refused; default run leaves all
+five payment flags closed (missing row inserted closed); re-apply after the
+payments layer stays green; missing-password gate refuses BEFORE any mutation; idempotent
 re-apply; prod-name refusal; name-mismatch refusal; role-1 refusal; preview
 redaction; superadmin opt-in refusal mutating nothing; seeded check green;
 duplicate-claim-row check failure; ledger `mail_domains`+`outbox_cancelled`

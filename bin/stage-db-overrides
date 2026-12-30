@@ -59,9 +59,18 @@
 #                                          (default gnp — this machine defaults to noizu)
 #   STAGE_DB_OVERRIDES_MAIL_DOMAINS        JSON array: the fixed stage recipient
 #                                          allowlist written to app_setting
-#                                          email.recipient_domains (default =
-#                                          the stage-intended list observed
-#                                          2026-12-30; narrowing it is go-1's call)
+#                                          email.recipient_domains
+#                                          (default '[]' — EMPTY: nothing can
+#                                          receive mail until Keith narrows it;
+#                                          Selvage 2026-12-30)
+#   STAGE_DB_OVERRIDES_PAYMENTS            closed (default) | open — status for
+#                                          the five payment/donation flags.
+#                                          'open' refuses to run unless the LIVE
+#                                          cluster proves the PayPal sandbox
+#                                          endpoint on every payment-capable
+#                                          deployment (payments_open_gate —
+#                                          stage is on LIVE PayPal; see the
+#                                          FLAG_SPEC comment).
 # Fixed logins seeded (names per gnp-qa-1, 2026-12-29):
 #   stage-test-staff      subadmin_management, NON-super role  → staff console + #94 reports
 #   stage-test-superadmin subadmin_management, role_id=1       → console + /testing/dafpay
@@ -76,7 +85,7 @@
 #
 set -euo pipefail
 
-VERSION="2026.12.30.3"
+VERSION="2026.12.30.4"
 STAGE_DB_NAME="gnp-stage-db"
 PROD_DB_NAME="gnp-prod-db"
 NAMESPACE="gnp-staging"
@@ -92,12 +101,13 @@ KUBECTL_CONTEXT="${STAGE_DB_OVERRIDES_KUBECTL_CONTEXT:-gnp}"
 # NOTE: the default is held in a single-quoted var — an inline
 # `${VAR:-["…"]}` default would have its inner double quotes stripped by
 # quote removal during expansion (verified: bash yields `[a.com,b.org]`).
-STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT='["greatnonprofits.org","noizu.com"]'
+STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT='[]'
 MAIL_DOMAINS_JSON="${STAGE_DB_OVERRIDES_MAIL_DOMAINS:-$STAGE_DB_OVERRIDES_MAIL_DOMAINS_DEFAULT}"
 
 MODE="plan"          # plan | apply | check
 LOCAL_TEST=0
 WITH_K8S=0
+ENV_BAD=0
 
 banner() { printf '\n== %s\n' "$*"; }
 die()    { printf 'FATAL: %s\n' "$*" >&2; exit 1; }
@@ -127,6 +137,36 @@ d = json.load(sys.stdin)
 assert isinstance(d, list) and all(isinstance(x, str) and x for x in d), "need a JSON array of non-empty domain strings"' \
   || die "STAGE_DB_OVERRIDES_MAIL_DOMAINS must be a JSON array of non-empty domain strings (got invalid JSON)"
 
+# ---------------------------------------------------------------- payments knob
+# Payment/donation flags default CLOSED (Selvage 2026-12-30): stage is still on
+# LIVE PayPal, and these flags live in the cloned database while the endpoint
+# they gate is env/chart-owned. The ONLY way to flip them open is to prove,
+# against the LIVE cluster, that every payment-capable deployment resolves
+# PPGF_ENDPOINT to the sandbox host as a plain env value — a secretRef value
+# is not proof and fails the gate (fail closed on anything unreadable).
+PAYMENTS_MODE="${STAGE_DB_OVERRIDES_PAYMENTS:-closed}"
+case "$PAYMENTS_MODE" in
+  closed|open) ;;
+  *) die "STAGE_DB_OVERRIDES_PAYMENTS must be 'closed' or 'open' (got '$PAYMENTS_MODE')" ;;
+esac
+PPGF_SANDBOX_PROOF="PPGF_ENDPOINT=https://api-m.sandbox.paypal.com"
+
+payments_open_gate() {
+  if [[ "$LOCAL_TEST" -eq 1 ]]; then
+    die "STAGE_DB_OVERRIDES_PAYMENTS=open is refused under --local-test: there is no live cluster to prove the sandbox endpoint against."
+  fi
+  echo "STAGE_DB_OVERRIDES_PAYMENTS=open — proving the sandbox endpoint on all payment-capable deployments ..."
+  local dep got
+  for dep in gnp-backend gnp-celery-worker gnp-celery-beat gnp-go-api; do
+    got="$($KUBECTL --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get deploy "$dep" -o jsonpath="{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{\"\\n\"}{end}" 2>/dev/null | grep '^PPGF_ENDPOINT=' || true)"
+    [[ "$got" == "$PPGF_SANDBOX_PROOF" ]] \
+      || die "payments gate: $dep does not carry exactly '$PPGF_SANDBOX_PROOF' (got: '${got:-<missing>}'). Payment flags stay closed."
+    echo "  $dep: sandbox endpoint proven"
+  done
+  echo "  sandbox endpoint proven on all 4 deployments — payment flags may open"
+}
+if [[ "$PAYMENTS_MODE" == "open" ]]; then payments_open_gate; fi
+
 # ---------------------------------------------------------------- db access
 # SQL in on stdin, psql output on stdout. Input is fed via stdin (never argv)
 # so nothing appears in process listings.
@@ -138,9 +178,9 @@ assert isinstance(d, list) and all(isinstance(x, str) and x for x in d), "need a
 # The socket exists only inside the pod's filesystem, so the session is
 # in-pod by construction (host proof accepts it, see below).
 if [[ -n "${STAGE_DB_OVERRIDES_PSQL:-}" ]]; then
-  db() { printf '%s' "$1" | ${STAGE_DB_OVERRIDES_PSQL}; }
+  db() { printf '\\set ON_ERROR_STOP on\n%s' "$1" | ${STAGE_DB_OVERRIDES_PSQL}; }
 else
-  PSQL_ARGS=(kubectl --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" exec "$POD" -c timescaledb -- su postgres -s /bin/sh -c "psql -d ${STAGE_DB_NAME} -At -v ON_ERROR_STOP=1")
+  PSQL_ARGS=("$KUBECTL" --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" exec -i "$POD" -c timescaledb -- su postgres -s /bin/sh -c "psql -d ${STAGE_DB_NAME} -At -v ON_ERROR_STOP=1")
   db() { printf '%s' "$1" | "${PSQL_ARGS[@]}"; }
 fi
 
@@ -200,7 +240,7 @@ banner "Preflight — expected tables"
 # correctly on stage AND on a plain public-schema local fixture. Never prefix
 # public. here — that hard-codes the wrong schema for the app tables.
 MISSING=0
-for t in flag_toggling django_celery_beat_periodictask roles subadmin_management app_setting email_outbox; do
+for t in flag_toggling django_celery_beat_periodictask django_celery_beat_periodictasks roles subadmin_management app_setting email_outbox; do
   CNT="$(db "SELECT CASE WHEN to_regclass('${t}') IS NULL THEN 0 ELSE 1 END;")"
   if [[ "$CNT" != "1" ]]; then echo "  MISSING: ${t}"; MISSING=1; else echo "  present: ${t}"; fi
 done
@@ -215,21 +255,21 @@ else
 fi
 
 # ---------------------------------------------------------------- section A: flags
-# Stage-intended flag values (clone restores PROD values; we reassert stage's).
-# Endpoint safety itself is env/chart-owned (see README); these flags open the
-# feature surface so sandbox testing is possible end to end.
-#   name                     status   why
-#   Donation                 open     core donate flow stays testable
-#   google_apple_pay         open     wallet flows against PayPal sandbox
-#   daf_payments             open     Chariot TEST service flow
-#   daf_proposals            open     Chariot TEST proposal flow
-#   ppgf_tip_single_payee    open     single-payee tip path the frontend reads
+# Payment/donation flags follow STAGE_DB_OVERRIDES_PAYMENTS (default closed —
+# see the payments-knob block above). Opening them without the sandbox proof
+# is impossible: the gate runs before this point and dies otherwise.
+#   name                     role
+#   Donation                 core donate flow — real money if the endpoint is live
+#   google_apple_pay         wallet flows — real money if the endpoint is live
+#   daf_payments             Chariot payments flow — real money if endpoint live
+#   daf_proposals            Chariot proposals — surface on the money path
+#   ppgf_tip_single_payee    single-payee tip path the frontend reads
 FLAG_SPEC=(
-  "Donation|open"
-  "google_apple_pay|open"
-  "daf_payments|open"
-  "daf_proposals|open"
-  "ppgf_tip_single_payee|open"
+  "Donation|${PAYMENTS_MODE}"
+  "google_apple_pay|${PAYMENTS_MODE}"
+  "daf_payments|${PAYMENTS_MODE}"
+  "daf_proposals|${PAYMENTS_MODE}"
+  "ppgf_tip_single_payee|${PAYMENTS_MODE}"
 )
 
 flags_sql() {
@@ -261,12 +301,13 @@ flags_check() {
 
 # ---------------------------------------------------------------- section B: celery
 celery_sql() {
-  printf 'BEGIN;\nUPDATE django_celery_beat_periodictask SET enabled=false WHERE enabled=true; -- stage: no prod scheduled jobs\nCOMMIT;'
+  printf 'BEGIN;\nUPDATE django_celery_beat_periodictask SET enabled=false WHERE enabled=true; -- stage: no prod scheduled jobs\nINSERT INTO django_celery_beat_periodictasks (ident, last_update) VALUES (1, now()) ON CONFLICT (ident) DO UPDATE SET last_update=now(); -- a running beat reloads only when this moves\nCOMMIT;'
 }
 
 celery_check() {
   local n names
   n="$(db "SELECT count(*) FROM django_celery_beat_periodictask WHERE enabled=true;")"
+  if [[ ! "$n" =~ ^[0-9]+$ ]]; then echo "  periodic tasks: could not be read — treated as unsafe"; return 1; fi
   if [[ "$n" -gt 0 ]]; then
     echo "  ENABLED periodic tasks (names only) — MUST be 0:"
     names="$(db "SELECT '    - ' || name FROM django_celery_beat_periodictask WHERE enabled=true ORDER BY name;")"
@@ -312,6 +353,10 @@ WITH cancelled AS (
   WHERE status IN ('queued','sending')
   RETURNING 1)
 SELECT 'cancelled ' || count(*) || ' cloned outbox row(s)' FROM cancelled;
+-- E3: cloned export jobs mail their requester when they finish
+DO \$\$ BEGIN IF to_regclass('staff_report_exports') IS NOT NULL THEN
+  UPDATE staff_report_exports SET status='failed', error='cancelled by stage-db-overrides', finished=now(), notify_sent=true WHERE status IN ('queued','running');
+END IF; END \$\$;
 COMMIT;
 SQL
 }
@@ -321,7 +366,7 @@ mail_rules_check() {
   # Compare ORDERED jsonb_agg on BOTH sides — never ::text, because jsonb::text
   # renders with ', ' separators and would mismatch the compact shell JSON.
   live_domains="$(db "SELECT coalesce((SELECT (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text(value) x)::text FROM app_setting WHERE setting='email.recipient_domains' AND deleted_on IS NULL), '(absent)');" || echo '(error)')"
-  domains_verdict="$(db "SELECT CASE WHEN (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text(value) x) = (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text('${MAIL_DOMAINS_SORTED}'::jsonb) x) THEN 'ok' ELSE 'MISMATCH' END FROM app_setting WHERE setting='email.recipient_domains' AND deleted_on IS NULL;" || echo '(error)')"
+  domains_verdict="$(db "SELECT CASE WHEN (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text(value) x) IS NOT DISTINCT FROM (SELECT jsonb_agg(x ORDER BY x) FROM jsonb_array_elements_text('${MAIL_DOMAINS_SORTED}'::jsonb) x) THEN 'ok' ELSE 'MISMATCH' END FROM app_setting WHERE setting='email.recipient_domains' AND deleted_on IS NULL;" || echo '(error)')"
   if [[ "$domains_verdict" == "ok" ]]; then
     echo "  recipient allowlist: stage list — ok (${MAIL_DOMAINS_SORTED})"
   else
@@ -531,13 +576,14 @@ env_audit() {
   echo "  (this script cannot prove env surface from the DB; run --with-k8s for URL-only env reads)"
   if [[ "$WITH_K8S" -eq 1 && "$LOCAL_TEST" -eq 0 ]]; then
     local ns dep key val
-    for dep in gnp-backend gnp-go-api; do
+    for dep in gnp-backend gnp-celery-worker gnp-celery-beat gnp-go-api; do
       key="$($KUBECTL --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get deploy "$dep" -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{"\n"}{end}' 2>/dev/null | grep -x 'PPGF_ENDPOINT' || true)"
       if [[ -n "$key" ]]; then
         val="$($KUBECTL --context "$KUBECTL_CONTEXT" -n "$NAMESPACE" get deploy "$dep" -o jsonpath="{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{\"\\n\"}{end}" | grep '^PPGF_ENDPOINT=' || true)"
         echo "    ${dep}: ${val:-PPGF_ENDPOINT present, value from secretRef (UNVERIFIED)}"
+        [[ "$val" == "PPGF_ENDPOINT=https://api-m.sandbox.paypal.com" ]] || ENV_BAD=1
       else
-        echo "    ${dep}: PPGF_ENDPOINT NOT SET — chart fix not rolled out yet"
+        echo "    ${dep}: PPGF_ENDPOINT NOT SET — live PayPal by default"; ENV_BAD=1
       fi
     done
   fi
@@ -582,6 +628,7 @@ case "$MODE" in
       # to demand (QA's exact-count check runs in the seeded check; see seed_check).
       echo "  org-manager claim/login proof: skipped (STAGE_DB_OVERRIDES_SEED_LOGINS != 1)"
     fi
+    [[ "$ENV_BAD" -eq 0 ]] || { echo "  PayPal endpoint: not proven to be the sandbox on every deployment"; FAIL=1; }
     if [[ "$FAIL" -eq 0 ]]; then
       echo "CHECK PASSED: stage DB state is the stage-intended state."
       exit 0
@@ -614,30 +661,29 @@ case "$MODE" in
   apply)
     banner "APPLY"
     seed_credentials_gate || true   # refuse BEFORE any mutation (apply-only checks; no-op unless SEED_LOGINS=1)
-    echo "-- mail safety (recipient allowlist, cc_rules, cloned queue) --"
-    MAIL_SQL="$(mail_rules_sql)"
-    printf '%s\n' "$MAIL_SQL"
-    db "$MAIL_SQL" >/dev/null
+    echo "-- mail safety, django_celery_beat, flag_toggling (one transaction) --"
+    CORE_SQL="BEGIN;
+$( { mail_rules_sql; celery_sql; echo; flags_sql; } | grep -vxE 'BEGIN;|COMMIT;' )
+COMMIT;"
+    printf '%s\n' "$CORE_SQL"
+    db "$CORE_SQL" >/dev/null || die "apply failed and was rolled back — nothing changed; keep every stage service stopped"
     CANCELLED_N="$(db "SELECT count(*) FROM email_outbox WHERE error='cancelled by stage-db-overrides ${VERSION} (cloned from prod queue)';")"
-    FLAGS_SQL="$(flags_sql)"
-    CELERY_SQL="$(celery_sql)"
-    echo "-- flag_toggling --"; printf '%s\n' "$FLAGS_SQL"
-    db "$FLAGS_SQL" >/dev/null
-    echo "-- django_celery_beat --"; printf '%s\n' "$CELERY_SQL"
-    db "$CELERY_SQL" >/dev/null
     if seed_credentials_gate; then
       echo "-- seed logins --"
-      db "$(staff_seed_sql)" >/dev/null && echo "   staff login seeded (hash stored, never printed)"
+      db "$(staff_seed_sql)" >/dev/null || die "staff login seed failed"; echo "   staff login seeded (hash stored, never printed)"
       if [[ "${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}" == "1" ]]; then
-        db "$(superadmin_seed_sql)" >/dev/null && echo "   superadmin login seeded (hash stored, never printed)"
+        db "$(superadmin_seed_sql)" >/dev/null || die "superadmin login seed failed"; echo "   superadmin login seeded (hash stored, never printed)"
       else
         echo "   superadmin login SKIPPED (STAGE_DB_OVERRIDES_SEED_SUPERADMIN != 1 — Keith approved staff + manager only)"
       fi
-      db "$(manager_seed_sql)" >/dev/null && echo "   org-manager login seeded (hash stored, never printed)"
+      db "$(manager_seed_sql)" >/dev/null || die "org-manager login seed failed"; echo "   org-manager login seeded (hash stored, never printed)"
     fi
     db "CREATE TABLE IF NOT EXISTS stage_db_overrides_log (id bigserial PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), script_version text NOT NULL, mode text NOT NULL, details jsonb NOT NULL DEFAULT '{}'::jsonb);" >/dev/null
-    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}', 'seed_superadmin', '${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}', 'mail_domains', '${MAIL_DOMAINS_SORTED}'::jsonb, 'outbox_cancelled', ${CANCELLED_N:-0}));" >/dev/null
+    db "INSERT INTO stage_db_overrides_log (script_version, mode, details) VALUES ('${VERSION}', 'apply', jsonb_build_object('flags', '${FLAG_SPEC[*]}', 'seed_logins', '${STAGE_DB_OVERRIDES_SEED_LOGINS:-0}', 'seed_superadmin', '${STAGE_DB_OVERRIDES_SEED_SUPERADMIN:-0}', 'payments', '${PAYMENTS_MODE}', 'mail_domains', '${MAIL_DOMAINS_SORTED}'::jsonb, 'outbox_cancelled', ${CANCELLED_N:-0}));" >/dev/null
     echo "ledger row written (stage_db_overrides_log)"
+    banner "Verify after apply"
+    _bad=0; flags_check || _bad=1; celery_check || _bad=1; mail_rules_check || _bad=1
+    [[ "$_bad" -eq 0 ]] || die "applied, but the result is not safe — keep every stage service stopped"
     ;;
 esac
 
